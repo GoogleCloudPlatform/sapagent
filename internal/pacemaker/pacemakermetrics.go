@@ -208,20 +208,29 @@ func collectPacemakerValAndLabels(ctx context.Context, params Parameters) (float
 		log.CtxLogger(ctx).Debug("No cloud properties")
 		return 0.0, labels
 	}
+
+	// Parse the Pacemaker configuration XML (required for most metrics).
 	properties := params.Config.GetCloudProperties()
 	projectID := properties.GetProjectId()
 	crmAvailable := params.Exists("crm")
 	pacemakerXMLString := XMLString(ctx, params.Execute, crmAvailable)
-
 	if pacemakerXMLString == nil {
 		log.CtxLogger(ctx).Debug("No pacemaker xml")
 		return 0.0, labels
 	}
 	pacemakerDocument, err := ParseXML([]byte(*pacemakerXMLString))
-
 	if err != nil {
 		log.CtxLogger(ctx).Debugw("Could not parse the pacemaker configuration xml", "xml", *pacemakerXMLString, "error", err)
 		return 0.0, labels
+	}
+
+	// Parse the local Pacemaker node name (not guaranteed to be the same as the instance name).
+	localNodeName := setLocalNodeName(ctx, params.Execute, properties.GetInstanceName())
+
+	// Parse the Pacemaker cluster resource manager (crm_mon) XML.
+	crmMon, err := data(ctx, params.Execute)
+	if err != nil {
+		log.CtxLogger(ctx).Debugw("Could not parse the pacemaker crm_mon xml", "error", err)
 	}
 
 	instances := clusterNodes(pacemakerDocument.Configuration.Nodes)
@@ -229,22 +238,19 @@ func collectPacemakerValAndLabels(ctx context.Context, params Parameters) (float
 	// This should prevent collisions when searching within a substring.
 	// Ex: instance11, ... , instance1
 	sort.Slice(instances, func(i, j int) bool { return len(instances[i]) > len(instances[j]) })
-
 	results := setPacemakerPrimitives(ctx, labels, pacemakerDocument.Configuration.Resources, instances, params.Config)
-
 	if id, ok := results["projectId"]; ok {
 		projectID = id
 	}
 
-	bearerToken, err := getBearerToken(ctx, results["serviceAccountJsonFile"], params.ConfigFileReader,
-		params.JSONCredentialsGetter, params.DefaultTokenGetter)
+	bearerToken, err := getBearerToken(ctx, results["serviceAccountJsonFile"], params.ConfigFileReader, params.JSONCredentialsGetter, params.DefaultTokenGetter)
 	if err != nil {
-		log.CtxLogger(ctx).Debugw("Could not parse the pacemaker configuration xml", "xml", *pacemakerXMLString, "error", err)
+		log.CtxLogger(ctx).Debugw("Could not obtain fence agent bearer token", "serviceAccountJsonFile", results["serviceAccountJsonFile"], "error", err)
 		return 0.0, labels
 	}
+
 	rscLocations := pacemakerDocument.Configuration.Constraints.RSCLocations
 	locationPreferenceSet := "false"
-
 	for _, rscLocation := range rscLocations {
 		idNode := rscLocation.ID
 		if strings.HasPrefix(idNode, "cli-prefer-") {
@@ -284,7 +290,7 @@ func collectPacemakerValAndLabels(ctx context.Context, params Parameters) (float
 
 	setPacemakerStonithClusterProperty(labels, pacemakerDocument.Configuration.CRMConfig.ClusterPropertySets)
 
-	collectASCSInstance(ctx, labels, pacemakerDocument.Configuration.Resources, params.Execute)
+	collectASCSInstance(ctx, labels, pacemakerDocument.Configuration.Resources, crmMon, localNodeName, properties.GetInstanceName())
 	collectEnqueueServer(ctx, labels, params.Execute)
 	setASCSConfigMetrics(ctx, labels, pacemakerDocument.Configuration.Resources.Groups, params.Execute)
 	setERSConfigMetrics(ctx, labels, pacemakerDocument.Configuration.Resources.Groups)
@@ -297,6 +303,22 @@ func collectPacemakerValAndLabels(ctx context.Context, params Parameters) (float
 	setHealthCheckInternalLoadBalancerMetrics(labels, pacemakerDocument.Configuration.Resources.Groups)
 
 	return 1.0, labels
+}
+
+// setLocalNodeName returns the local Pacemaker node name for the instance.
+func setLocalNodeName(ctx context.Context, exec commandlineexecutor.Execute, instanceName string) string {
+	var localNodeName string
+	result := exec(ctx, commandlineexecutor.Params{
+		Executable: "crm_node",
+		Args:       []string{"-n"},
+	})
+	if result.Error != nil {
+		log.CtxLogger(ctx).Debugw("Could not obtain local node name from crm_node, falling back to cloud properties", "error", result.Error)
+		localNodeName = instanceName
+	} else {
+		localNodeName = strings.TrimSpace(result.StdOut)
+	}
+	return localNodeName
 }
 
 // clusterNodes returns a list of VM instance names from a list of CIBNode objects.
@@ -649,32 +671,24 @@ func getBearerToken(ctx context.Context, serviceAccountJSONFile string, fileRead
 // collectASCSInstance determines the VM instances currently running the ASCS/SCS and ERS resources
 // by matching SAPInstance primitive IDs (classified via START_PROFILE or InstanceName in the CIB)
 // against active resource placements in crm_mon XML output.
-func collectASCSInstance(ctx context.Context, labels map[string]string, resources Resources, exec commandlineexecutor.Execute) {
+func collectASCSInstance(ctx context.Context, labels map[string]string, resources Resources, crmMon *CRMMon, localNodeName, instanceName string) {
 	labels["ascs_instance"] = ""
 	labels["ers_instance"] = ""
 
-	ascsID, ersID := sapInstancePrimitiveIDs(resources)
-	if ascsID == "" && ersID == "" {
+	if crmMon == nil {
+		log.CtxLogger(ctx).Debug("could not fetch crm_mon data, skipping metric collection for: ascs_instance, ers_instance")
 		return
 	}
 
-	result := exec(ctx, commandlineexecutor.Params{
-		Executable: "crm_mon",
-		Args:       []string{"--as-xml"},
-	})
-	if result.Error != nil {
-		log.CtxLogger(ctx).Debugw("Command 'crm_mon --as-xml' failed, skipping ascs_instance metric collection.", "error", result.Error)
-		return
-	}
-	crm, err := parseCRMMon([]byte(result.StdOut))
-	if err != nil {
-		log.CtxLogger(ctx).Debugw("Could not parse crm_mon XML output, skipping ascs_instance metric collection.", "error", err)
+	ascsID, ersID := sapInstancePrimitiveIDs(resources)
+	if ascsID == "" && ersID == "" {
+		log.CtxLogger(ctx).Debug("could not fetch SAPInstance primitive IDs, skipping metric collection for: ascs_instance, ers_instance")
 		return
 	}
 
 	var crmResources []CRMResource
-	crmResources = append(crmResources, crm.Resources.Group...)
-	crmResources = append(crmResources, crm.Resources.General...)
+	crmResources = append(crmResources, crmMon.Resources.Group...)
+	crmResources = append(crmResources, crmMon.Resources.General...)
 	for _, r := range crmResources {
 		if r.Role != "Started" || r.Node.Name == "" || r.ID == "" {
 			continue
@@ -685,6 +699,13 @@ func collectASCSInstance(ctx context.Context, labels map[string]string, resource
 		case ersID:
 			labels["ers_instance"] = r.Node.Name
 		}
+	}
+
+	if localNodeName != "" && labels["ascs_instance"] == localNodeName {
+		labels["ascs_instance"] = instanceName
+	}
+	if localNodeName != "" && labels["ers_instance"] == localNodeName {
+		labels["ers_instance"] = instanceName
 	}
 }
 

@@ -69,6 +69,8 @@ type (
 var (
 	//go:embed test_data/credentials.json
 	defaultCredentials string
+	//go:embed test_data/crm-mon.xml
+	defaultCRMMonXML string
 	//go:embed test_data/metricoverride.yaml
 	testFS embed.FS
 
@@ -526,6 +528,15 @@ func wantSuccessfulAccessPacemakerMetrics(ts *timestamppb.Timestamp, pacemakerEx
 		"cluster_healthy":                   "true",
 		"saphanasr_angi_installed":          "true",
 	}
+}
+
+func mustParseCRMMon(t *testing.T, xmlData string) *CRMMon {
+	t.Helper()
+	crmMon, err := parseCRMMon([]byte(xmlData))
+	if err != nil {
+		t.Fatalf("parseCRMMon() returned unexpected error: %v", err)
+	}
+	return crmMon
 }
 
 func TestCheckAPIAccess(t *testing.T) {
@@ -1538,9 +1549,33 @@ func TestCollectPacemakerMetrics(t *testing.T) {
 		locationPref        string
 	}{
 		{
-			name:                "XMLNotFound",
-			osVendorID:          "rhel",
-			exec:                defaultExec,
+			name:       "NilCloudProperties",
+			osVendorID: "rhel",
+			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
+				return commandlineexecutor.Result{
+					StdOut: pacemakerCloneXML,
+					StdErr: "",
+				}
+			},
+			exists:              defaultExists,
+			config:              defaultPacemakerConfigNoCloudProperties,
+			workloadConfig:      collectionDefinition.GetWorkloadValidation(),
+			wantPacemakerExists: float64(0.0),
+			wantPacemakerLabels: wantNoPropertiesPacemakerMetrics,
+			locationPref:        "false",
+		},
+		{
+			name:       "XMLNotFound",
+			osVendorID: "rhel",
+			exec: func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
+				if params.Executable == "rpm" {
+					return commandlineexecutor.Result{}
+				}
+				return commandlineexecutor.Result{
+					Error:    errors.New("command not found"),
+					ExitCode: 1,
+				}
+			},
 			exists:              func(string) bool { return false },
 			config:              defaultConfiguration,
 			workloadConfig:      collectionDefinition.GetWorkloadValidation(),
@@ -1552,7 +1587,7 @@ func TestCollectPacemakerMetrics(t *testing.T) {
 			osVendorID: "rhel",
 			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
 				return commandlineexecutor.Result{
-					StdOut: "Error: Bad XML",
+					StdOut: "Not XML content",
 					StdErr: "",
 				}
 			},
@@ -1582,7 +1617,7 @@ func TestCollectPacemakerMetrics(t *testing.T) {
 			wantPacemakerLabels: wantServiceAccountErrorPacemakerMetrics,
 		},
 		{
-			name:       "ServiceAccountReadSuccess",
+			name:       "ServiceAccountReadWithNoAccess",
 			osVendorID: "rhel",
 			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
 				return commandlineexecutor.Result{
@@ -1597,6 +1632,39 @@ func TestCollectPacemakerMetrics(t *testing.T) {
 			credGetter:          defaultCredGetter,
 			wantPacemakerExists: float64(1.0),
 			wantPacemakerLabels: wantDefaultPacemakerMetrics,
+			locationPref:        "false",
+		},
+		{
+			name:       "ServiceAccountReadWithAccess",
+			osVendorID: "rhel",
+			exec: func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
+				if params.Executable == "curl" {
+					if params.Args[2] == "https://compute.googleapis.com/compute/v1/projects/core-connect-dev?fields=id" {
+						return commandlineexecutor.Result{
+							StdOut: jsonHealthyResponse,
+							StdErr: "",
+						}
+					}
+					if params.Args[8] == fmt.Sprintf(`{"dryRun": true, "entries": [{"logName": "projects/%s`, "core-connect-dev")+
+						`/logs/test-log", "resource": {"type": "gce_instance"}, "textPayload": "foo"}]}` {
+						return commandlineexecutor.Result{
+							StdOut: jsonHealthyResponse,
+							StdErr: "",
+						}
+					}
+				}
+				return commandlineexecutor.Result{
+					StdOut: pacemakerServiceAccountXML,
+					StdErr: "",
+				}
+			},
+			exists:              defaultExists,
+			config:              defaultConfiguration,
+			workloadConfig:      collectionDefinition.GetWorkloadValidation(),
+			fileReader:          defaultFileReader,
+			credGetter:          defaultCredGetter,
+			wantPacemakerExists: float64(1.0),
+			wantPacemakerLabels: wantSuccessfulAccessPacemakerMetrics,
 			locationPref:        "false",
 		},
 		{
@@ -1669,39 +1737,6 @@ func TestCollectPacemakerMetrics(t *testing.T) {
 			locationPref:        "false",
 		},
 		{
-			name:       "ProjectID",
-			osVendorID: "rhel",
-			exec: func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
-				if params.Executable == "curl" {
-					if params.Args[2] == "https://compute.googleapis.com/compute/v1/projects/core-connect-dev?fields=id" {
-						return commandlineexecutor.Result{
-							StdOut: jsonHealthyResponse,
-							StdErr: "",
-						}
-					}
-					if params.Args[8] == fmt.Sprintf(`{"dryRun": true, "entries": [{"logName": "projects/%s`, "core-connect-dev")+
-						`/logs/test-log", "resource": {"type": "gce_instance"}, "textPayload": "foo"}]}` {
-						return commandlineexecutor.Result{
-							StdOut: jsonHealthyResponse,
-							StdErr: "",
-						}
-					}
-				}
-				return commandlineexecutor.Result{
-					StdOut: pacemakerServiceAccountXML,
-					StdErr: "",
-				}
-			},
-			exists:              defaultExists,
-			config:              defaultConfiguration,
-			workloadConfig:      collectionDefinition.GetWorkloadValidation(),
-			fileReader:          defaultFileReader,
-			credGetter:          defaultCredGetter,
-			wantPacemakerExists: float64(1.0),
-			wantPacemakerLabels: wantSuccessfulAccessPacemakerMetrics,
-			locationPref:        "false",
-		},
-		{
 			name:       "LocationPref",
 			osVendorID: "sles",
 			exec: func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
@@ -1752,22 +1787,6 @@ func TestCollectPacemakerMetrics(t *testing.T) {
 			tokenGetter:         defaultToxenGetter,
 			wantPacemakerExists: float64(1.0),
 			wantPacemakerLabels: wantClonePacemakerMetrics,
-			locationPref:        "false",
-		},
-		{
-			name:       "NilCloudProperties",
-			osVendorID: "rhel",
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: pacemakerCloneXML,
-					StdErr: "",
-				}
-			},
-			exists:              defaultExists,
-			config:              defaultPacemakerConfigNoCloudProperties,
-			workloadConfig:      collectionDefinition.GetWorkloadValidation(),
-			wantPacemakerExists: float64(0.0),
-			wantPacemakerLabels: wantNoPropertiesPacemakerMetrics,
 			locationPref:        "false",
 		},
 	}
@@ -2088,41 +2107,33 @@ func TestCollectASCSInstance(t *testing.T) {
 			},
 		},
 	}
+	defaultCRMMon := mustParseCRMMon(t, defaultCRMMonXML)
 
 	tests := []struct {
-		name      string
-		resources Resources
-		exec      commandlineexecutor.Execute
-		want      map[string]string
+		name          string
+		resources     Resources
+		crmMon        *CRMMon
+		localNodeName string
+		instanceName  string
+		want          map[string]string
 	}{
 		{
-			name:      "NoSAPInstancePrimitives",
-			resources: Resources{},
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{Error: errors.New("unexpected crm_mon call")}
-			},
+			name:          "NoCRMMonData",
+			resources:     defaultCSResources,
+			localNodeName: "sap-posascs11",
+			instanceName:  "vm-sap-posascs11",
+			crmMon:        nil,
 			want: map[string]string{
 				"ascs_instance": "",
 				"ers_instance":  "",
 			},
 		},
 		{
-			name:      "CRMMonCommandError",
-			resources: defaultCSResources,
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{Error: errors.New("crm_mon failed")}
-			},
-			want: map[string]string{
-				"ascs_instance": "",
-				"ers_instance":  "",
-			},
-		},
-		{
-			name:      "InvalidCRMMonXML",
-			resources: defaultCSResources,
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{StdOut: "invalid xml"}
-			},
+			name:          "NoSAPInstancePrimitives",
+			resources:     Resources{},
+			crmMon:        defaultCRMMon,
+			localNodeName: "sap-posascs11",
+			instanceName:  "vm-sap-posascs11",
 			want: map[string]string{
 				"ascs_instance": "",
 				"ers_instance":  "",
@@ -2131,20 +2142,23 @@ func TestCollectASCSInstance(t *testing.T) {
 		{
 			name:      "StoppedResources",
 			resources: defaultCSResources,
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: `<?xml version="1.0"?>
-<crm_mon version="2.0.1">
-  <resources>
-    <group id="grp_RX1_ASCS00">
-      <resource id="rsc_sap_RX1_ASCS00" resource_agent="ocf::heartbeat:SAPInstance" role="Stopped"/>
-    </group>
-    <group id="nw8_ERS10_group">
-      <resource id="custom_ers_primitive" resource_agent="ocf::heartbeat:SAPInstance" role="Stopped"/>
-    </group>
-  </resources>
-</crm_mon>`,
-				}
+			crmMon: &CRMMon{
+				Resources: CRMResources{
+					Group: []CRMResource{
+						{
+							ID:    "grp_RX1_ASCS00",
+							Agent: "ocf::heartbeat:SAPInstance",
+							Role:  "Stopped",
+							Node:  CRMResourceNode{Name: "sap-posascs11"},
+						},
+						{
+							ID:    "nw8_ERS10_group",
+							Agent: "ocf::heartbeat:SAPInstance",
+							Role:  "Stopped",
+							Node:  CRMResourceNode{Name: "sap-posers12"},
+						},
+					},
+				},
 			},
 			want: map[string]string{
 				"ascs_instance": "",
@@ -2152,35 +2166,25 @@ func TestCollectASCSInstance(t *testing.T) {
 			},
 		},
 		{
-			name:      "CustomGroupAndResourceNamesWithAppServerGroup",
-			resources: defaultCSResources,
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: `<?xml version="1.0"?>
-<crm_mon version="2.0.1">
-  <resources>
-    <group id="sap_app_servers">
-      <resource id="rsc_sap_RX1_D00" resource_agent="ocf::heartbeat:SAPInstance" role="Started">
-        <node name="sap-app01"/>
-      </resource>
-    </group>
-    <group id="nw8_ERS10_group">
-      <resource id="custom_ers_primitive" resource_agent="ocf::heartbeat:SAPInstance" role="Started">
-        <node name="sap-posers12"/>
-      </resource>
-    </group>
-    <group id="grp_RX1_ASCS00">
-      <resource id="rsc_sap_RX1_ASCS00" resource_agent="ocf::heartbeat:SAPInstance" role="Started">
-        <node name="sap-posascs11"/>
-      </resource>
-    </group>
-  </resources>
-</crm_mon>`,
-				}
+			name:          "ASCSInstanceNameSubstitution",
+			resources:     defaultCSResources,
+			crmMon:        defaultCRMMon,
+			localNodeName: "sap-posascs11",
+			instanceName:  "vm-sap-posascs11",
+			want: map[string]string{
+				"ascs_instance": "vm-sap-posascs11",
+				"ers_instance":  "sap-posers12",
 			},
+		},
+		{
+			name:          "ERSInstanceNameSubstitution",
+			resources:     defaultCSResources,
+			crmMon:        defaultCRMMon,
+			localNodeName: "sap-posers12",
+			instanceName:  "vm-sap-posers12",
 			want: map[string]string{
 				"ascs_instance": "sap-posascs11",
-				"ers_instance":  "sap-posers12",
+				"ers_instance":  "vm-sap-posers12",
 			},
 		},
 		{
@@ -2207,20 +2211,23 @@ func TestCollectASCSInstance(t *testing.T) {
 					},
 				},
 			},
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: `<?xml version="1.0"?>
-<crm_mon version="2.0.1">
-  <resources>
-    <resource id="java_scs_primitive" resource_agent="ocf:heartbeat:SAPInstance" role="Started">
-      <node name="sap-javascs01"/>
-    </resource>
-    <resource id="java_ers_primitive" resource_agent="ocf:heartbeat:SAPInstance" role="Started">
-      <node name="sap-javaers02"/>
-    </resource>
-  </resources>
-</crm_mon>`,
-				}
+			crmMon: &CRMMon{
+				Resources: CRMResources{
+					General: []CRMResource{
+						{
+							ID:    "java_scs_primitive",
+							Agent: "ocf::heartbeat:SAPInstance",
+							Role:  "Started",
+							Node:  CRMResourceNode{Name: "sap-javascs01"},
+						},
+						{
+							ID:    "java_ers_primitive",
+							Agent: "ocf::heartbeat:SAPInstance",
+							Role:  "Started",
+							Node:  CRMResourceNode{Name: "sap-javaers02"},
+						},
+					},
+				},
 			},
 			want: map[string]string{
 				"ascs_instance": "sap-javascs01",
@@ -2232,7 +2239,7 @@ func TestCollectASCSInstance(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			got := map[string]string{}
-			collectASCSInstance(t.Context(), got, tc.resources, tc.exec)
+			collectASCSInstance(t.Context(), got, tc.resources, tc.crmMon, tc.localNodeName, tc.instanceName)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("collectASCSInstance(%v) returned unexpected diff (-want +got):\n%s", tc.resources, diff)
 			}
