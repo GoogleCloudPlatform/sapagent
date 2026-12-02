@@ -877,8 +877,11 @@ func collectASCSVirtualIP(ctx context.Context, labels map[string]string, exec co
 
 	// Get the ASCS virtual host name and IP address.
 	ascsVirtualName := virtualHostName(ctx, exec, sapsid, ascsVirtualNamePattern)
+	if ascsVirtualName == "" || strings.Contains(ascsVirtualName, "$") {
+		ascsVirtualName = virtualHostName(ctx, exec, sapsid, "^j2ee/scs/host")
+	}
 	if ascsVirtualName != "" {
-		if ip, err := net.LookupIP(ascsVirtualName); err == nil {
+		if ip, err := net.LookupIP(ascsVirtualName); err == nil && len(ip) > 0 {
 			labels["ascs_virtual_ip"] = ip[0].String()
 		}
 	}
@@ -886,7 +889,7 @@ func collectASCSVirtualIP(ctx context.Context, labels map[string]string, exec co
 	if ersVirtualNamePattern != "" {
 		ersVirtualName := virtualHostName(ctx, exec, sapsid, ersVirtualNamePattern)
 		if ersVirtualName != "" {
-			if ip, err := net.LookupIP(ersVirtualName); err == nil {
+			if ip, err := net.LookupIP(ersVirtualName); err == nil && len(ip) > 0 {
 				labels["ers_virtual_ip"] = ip[0].String()
 			}
 		}
@@ -901,7 +904,7 @@ func virtualHostName(ctx context.Context, exec commandlineexecutor.Execute, saps
 	})
 	parts := strings.Split(result.StdOut, "=")
 	if result.Error != nil || len(parts) < 2 {
-		log.CtxLogger(ctx).Debugw("Could not find virtual host name. Skipping ascs_virtual_ip and ers_virtual_ip metric collection.", "error", result.Error)
+		log.CtxLogger(ctx).Debugw("Could not find virtual host name.", "pattern", pattern, "error", result.Error)
 		return ""
 	}
 	return strings.TrimSpace(parts[1])

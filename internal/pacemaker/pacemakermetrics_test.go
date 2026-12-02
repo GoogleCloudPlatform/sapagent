@@ -2915,6 +2915,36 @@ func TestCollectASCSVirtualIP(t *testing.T) {
 			},
 		},
 		{
+			name: "SuccessJava",
+			exec: func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
+				switch {
+				case strings.Contains(params.ArgsToSplit, "/usr/sap/sapservices"):
+					return commandlineexecutor.Result{
+						StdOut:   "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
+						ExitCode: 0,
+						StdErr:   "",
+					}
+				case strings.Contains(params.ArgsToSplit, "^enque/serverhost"):
+					return commandlineexecutor.Result{}
+				case strings.Contains(params.ArgsToSplit, "^j2ee/scs/host"):
+					return commandlineexecutor.Result{
+						StdOut:   "j2ee/scs/host=12.123.123.13\n",
+						ExitCode: 0,
+						StdErr:   "",
+					}
+				}
+				return commandlineexecutor.Result{}
+			},
+			labels: map[string]string{
+				"enqueue_server": "ENSA1",
+			},
+			want: map[string]string{
+				"ascs_virtual_ip": "12.123.123.13",
+				"ers_virtual_ip":  "",
+				"enqueue_server":  "ENSA1",
+			},
+		},
+		{
 			name: "InvalidEnqueueServer",
 			exec: func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
 				switch {
