@@ -285,7 +285,7 @@ func collectPacemakerValAndLabels(ctx context.Context, params Parameters) (float
 	setPacemakerHANATopologyCloneAttrs(labels, cloneResources)
 
 	setPacemakerAPIAccess(ctx, labels, projectID, bearerToken, params.Execute)
-	setPacemakerMaintenanceMode(ctx, labels, crmAvailable, params.Execute)
+	setPacemakerMaintenanceMode(ctx, labels, pacemakerDocument)
 	setPacemakerClusterHealthy(ctx, labels, params.Execute)
 
 	setPacemakerStonithClusterProperty(labels, pacemakerDocument.Configuration.CRMConfig.ClusterPropertySets)
@@ -437,27 +437,36 @@ func checkAPIAccess(ctx context.Context, exec commandlineexecutor.Execute, args 
 	return jsonResponse.ResponseError == nil, nil
 }
 
-// setPacemakerMaintenanceMode defines the pacemaker maintenance mode label for the metric validation
-// collector.
-func setPacemakerMaintenanceMode(ctx context.Context, labels map[string]string, crmAvailable bool, exec commandlineexecutor.Execute) {
-	result := commandlineexecutor.Result{}
-	if crmAvailable {
-		result = exec(ctx, commandlineexecutor.Params{
-			Executable:  "sh",
-			ArgsToSplit: "-c 'crm configure show | grep maintenance | grep true'",
-		})
-	} else {
-		result = exec(ctx, commandlineexecutor.Params{
-			Executable:  "sh",
-			ArgsToSplit: "-c 'pcs property show | grep maintenance | grep true'",
-		})
+// isPacemakerTruthy returns true if val represents a Pacemaker truthy boolean value.
+func isPacemakerTruthy(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "true", "yes", "on", "1":
+		return true
+	default:
+		return false
 	}
-	log.CtxLogger(ctx).Debugw("Pacemaker maintenance mode", "maintenanceMode", result.StdOut, "stderr", result.StdErr, "err", result.Error)
-	maintenanceModeLabel := "false"
-	if result.Error == nil && result.StdOut != "" {
-		maintenanceModeLabel = "true"
+}
+
+// setPacemakerMaintenanceMode determines if the cluster is in maintenance mode
+// and sets the corresponding metric label.
+func setPacemakerMaintenanceMode(ctx context.Context, labels map[string]string, cib *CIB) {
+	labels["maintenance_mode_active"] = "false"
+	if cib == nil {
+		return
 	}
-	labels["maintenance_mode_active"] = maintenanceModeLabel
+	for _, cp := range cib.Configuration.CRMConfig.ClusterPropertySets {
+		if cp.ID != "cib-bootstrap-options" {
+			continue
+		}
+		for _, nvPair := range cp.NVPairs {
+			if nvPair.Name == "maintenance-mode" && isPacemakerTruthy(nvPair.Value) {
+				labels["maintenance_mode_active"] = "true"
+				break
+			}
+		}
+		break
+	}
+	log.CtxLogger(ctx).Debugw("Pacemaker maintenance mode", "maintenanceMode", labels["maintenance_mode_active"])
 }
 
 func setPacemakerClusterHealthy(ctx context.Context, labels map[string]string, exec commandlineexecutor.Execute) {
