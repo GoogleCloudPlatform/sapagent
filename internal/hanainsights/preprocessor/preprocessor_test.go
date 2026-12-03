@@ -19,6 +19,7 @@ package preprocessor
 import (
 	"fmt"
 	"os"
+	"path"
 	"regexp"
 	"strings"
 	"testing"
@@ -165,7 +166,27 @@ func TestReadRules(t *testing.T) {
 			}
 		})
 	}
+}
 
+func TestReadAllRules(t *testing.T) {
+	got, err := ReadRules(RuleFilenames)
+	if err != nil {
+		t.Fatalf("ReadRules(RuleFilenames) returned unexpected error: %v", err)
+	}
+	if len(got) != len(RuleFilenames) {
+		gotIDs := make(map[string]bool, len(got))
+		for _, r := range got {
+			gotIDs[r.GetId()] = true
+		}
+		var skipped []string
+		for _, filename := range RuleFilenames {
+			id := strings.TrimSuffix(path.Base(filename), ".json")
+			if !gotIDs[id] {
+				skipped = append(skipped, filename)
+			}
+		}
+		t.Errorf("ReadRules(RuleFilenames) returned %d rules, want %d (skipped: %v)", len(got), len(RuleFilenames), skipped)
+	}
 }
 
 func TestQueryExecutionOrder(t *testing.T) {
