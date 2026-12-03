@@ -113,12 +113,11 @@ func ReadRules(files []string) ([]*rpb.Rule, error) {
 		}
 		err = validateRule(rule, ruleIds, globalKBKeys)
 		if err != nil {
-			log.Logger.Warnf("Skipping rule: ", "id", rule.GetId(), "err", err.Error())
+			log.Logger.Errorw("Skipping rule: ", "id", rule.GetId(), "err", err.Error())
 			continue
 		}
-
 		if rule.Queries, err = QueryExecutionOrder(rule.Queries); err != nil {
-			log.Logger.Errorf("Error ordering queries", "rule", rule.Id, "error", err)
+			log.Logger.Errorw("Error ordering queries", "rule", rule.GetId(), "error", err)
 			continue
 		}
 		rules = append(rules, rule)
