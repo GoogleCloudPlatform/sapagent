@@ -8,7 +8,12 @@
   "queries": [
     {
       "name": "q_numa_aware_check",
-      "sql": "SELECT VALUE AS VALUE FROM M_INIFILE_CONTENTS WHERE FILE_NAME='indexserver.ini' AND KEY='load_table_numa_aware' ORDER BY CASE LAYER_NAME WHEN 'HOST' THEN 1 WHEN 'DATABASE' THEN 2 WHEN 'SYSTEM' THEN 3 WHEN 'DEFAULT' THEN 4 ELSE 5 END LIMIT 1",
+      "sql": "SELECT CASE WHEN LOWER(VALUE) IN ('true', '1') THEN 'true' ELSE 'false' END AS VALUE FROM M_INIFILE_CONTENTS WHERE FILE_NAME='indexserver.ini' AND KEY='load_table_numa_aware' ORDER BY CASE LAYER_NAME WHEN 'HOST' THEN 1 WHEN 'DATABASE' THEN 2 WHEN 'SYSTEM' THEN 3 WHEN 'DEFAULT' THEN 4 ELSE 5 END LIMIT 1",
+      "columns": ["VALUE"]
+    },
+    {
+      "name": "q_numa_nodes_count",
+      "sql": "SELECT COUNT(DISTINCT NUMA_NODE_ID) AS VALUE FROM M_NUMA_NODES",
       "columns": ["VALUE"]
     }
   ],
@@ -16,9 +21,44 @@
     {
       "id": "rec_1",
       "trigger": {
-        "lhs": "q_numa_aware_check:VALUE",
-        "operation": "NEQ",
-        "rhs": "true"
+        "operation": "AND",
+        "child_evals": [
+          {
+            "lhs": "q_numa_nodes_count:VALUE",
+            "operation": "GT",
+            "rhs": "1"
+          },
+          {
+            "operation": "OR",
+            "child_evals": [
+              {
+                "lhs": "q_numa_aware_check:VALUE",
+                "operation": "EQ",
+                "rhs": "false"
+              },
+              {
+                "operation": "AND",
+                "child_evals": [
+                  {
+                    "lhs": "q_hana_version:major",
+                    "operation": "EQ",
+                    "rhs": "2"
+                  },
+                  {
+                    "lhs": "q_hana_version:sps",
+                    "operation": "LT",
+                    "rhs": "8"
+                  },
+                  {
+                    "lhs": "q_numa_aware_check:VALUE",
+                    "operation": "NEQ",
+                    "rhs": "true"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
       },
       "actions": [
         {
