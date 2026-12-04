@@ -322,7 +322,8 @@ func (c *ConfigureInstance) configureX5RHEL(ctx context.Context) (bool, error) {
 	}
 
 	// TODO: Verify if custom tuned parameters for X5 series require changes in the tuned profile.
-	tunedReapply, err := c.checkAndRegenerateFile(ctx, "/etc/tuned/google-x5/tuned.conf", googleX5TunedConf)
+	tunedConf := c.tunedProfilePath(ctx, string(osRelease), "google-x5")
+	tunedReapply, err := c.checkAndRegenerateFile(ctx, tunedConf, googleX5TunedConf)
 	if err != nil {
 		return false, err
 	}
@@ -484,7 +485,7 @@ func (c *ConfigureInstance) describeX5(ctx context.Context) (subcommands.ExitSta
 	targetConfFile := "/etc/saptune/extra/google-x5.conf"
 	confBytes := googleX5Conf
 	if strings.Contains(osRelease, "Red Hat Enterprise Linux") {
-		targetConfFile = "/etc/tuned/google-x5/tuned.conf"
+		targetConfFile = c.tunedProfilePath(ctx, osRelease, "google-x5")
 		confBytes = googleX5TunedConf
 	}
 

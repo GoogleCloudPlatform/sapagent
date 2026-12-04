@@ -33,6 +33,7 @@ import (
 
 	"flag"
 	"golang.org/x/exp/slices"
+	"github.com/Masterminds/semver/v3"
 	"github.com/google/subcommands"
 	"github.com/GoogleCloudPlatform/sapagent/internal/onetime"
 	"github.com/GoogleCloudPlatform/sapagent/internal/usagemetrics"
@@ -64,6 +65,10 @@ const (
 	operationRemoveLine       = "REMOVE_LINE"
 	operationRemoveValue      = "REMOVE_VALUE"
 	operationLogMessage       = "LOG_MESSAGE"
+
+	tunedMainConfPath     = "/etc/tuned/tuned-main.conf"
+	tunedLegacyProfileDir = "/etc/tuned"
+	tunedNewProfileDir    = "/etc/tuned/profiles"
 )
 
 type diff struct {
@@ -553,8 +558,9 @@ func regenerateLine(ctx context.Context, got, want string) (bool, string) {
 }
 
 var (
-	saptuneSolutionRegex = regexp.MustCompile(`(?i)enabled Solution:[ \t]*([^\r\n]+)`)
-	saptuneNotesRegex    = regexp.MustCompile(`(?i)additional enabled Notes:[ \t]*([^\r\n]+)`)
+	saptuneSolutionRegex        = regexp.MustCompile(`(?i)enabled Solution:[ \t]*([^\r\n]+)`)
+	saptuneNotesRegex           = regexp.MustCompile(`(?i)additional enabled Notes:[ \t]*([^\r\n]+)`)
+	rhelMinVersionTunedProfiles = semver.MustParse("10.0")
 )
 
 func parseSaptuneSolution(stdout string) string {
@@ -669,4 +675,52 @@ func (c *ConfigureInstance) readCurrentFileContent(filePath string) string {
 		return "NOT_SET"
 	}
 	return strings.TrimSpace(string(data))
+}
+
+// tunedProfilePath returns the full path to tuned.conf for the given profile.
+// It checks profile_dirs in /etc/tuned/tuned-main.conf first, then falls back
+// to RHEL version detection (RHEL 10+ uses /etc/tuned/profiles/).
+func (c *ConfigureInstance) tunedProfilePath(ctx context.Context, osRelease, profile string) string {
+	if c.ReadFile == nil {
+		c.ReadFile = os.ReadFile
+	}
+	if data, err := c.ReadFile(tunedMainConfPath); err == nil {
+		if dir, ok := parseTunedProfileDir(string(data)); ok {
+			p := path.Join(dir, profile, "tuned.conf")
+			log.CtxLogger(ctx).Infof("Resolved tuned profile path from %s: %s", tunedMainConfPath, p)
+			return p
+		}
+	}
+	if strings.Contains(osRelease, "Red Hat Enterprise Linux") {
+		if matches := versionRegex.FindStringSubmatch(osRelease); len(matches) == 2 && matches[1] != "" {
+			if version, err := semver.NewVersion(matches[1]); err == nil && version.GreaterThanEqual(rhelMinVersionTunedProfiles) {
+				p := path.Join(tunedNewProfileDir, profile, "tuned.conf")
+				log.CtxLogger(ctx).Infof("Resolved tuned profile path from RHEL version %s: %s", matches[1], p)
+				return p
+			}
+		}
+	}
+	return path.Join(tunedLegacyProfileDir, profile, "tuned.conf")
+}
+
+// parseTunedProfileDir extracts the user profile directory from tuned-main.conf's
+// profile_dirs directive, iterating in reverse so later entries take precedence
+// (matching TuneD behavior).
+func parseTunedProfileDir(mainConf string) (string, bool) {
+	for _, line := range strings.Split(mainConf, "\n") {
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) != "profile_dirs" {
+			continue
+		}
+		dirs := strings.FieldsFunc(parts[1], func(r rune) bool {
+			return r == ',' || r == ';'
+		})
+		for i := len(dirs) - 1; i >= 0; i-- {
+			dir := path.Clean(strings.TrimSpace(dirs[i]))
+			if dir == tunedNewProfileDir || dir == tunedLegacyProfileDir {
+				return dir, true
+			}
+		}
+	}
+	return "", false
 }

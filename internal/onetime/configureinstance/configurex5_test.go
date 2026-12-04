@@ -19,6 +19,7 @@ package configureinstance
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -664,7 +665,7 @@ func TestConfigureX5RHEL(t *testing.T) {
 		{
 			name: "FailedToWriteTunedConf",
 			c: ConfigureInstance{
-				ReadFile:    defaultReadFile([]error{nil, fmt.Errorf("failed to read")}, []string{`NAME="Red Hat Enterprise Linux"`, ""}),
+				ReadFile:    defaultReadFile([]error{nil, os.ErrNotExist, fmt.Errorf("failed to read")}, []string{`NAME="Red Hat Enterprise Linux"`, "", ""}),
 				ExecuteFunc: defaultExecute([]int{0}, []string{""}),
 			},
 			want:    false,
@@ -673,7 +674,7 @@ func TestConfigureX5RHEL(t *testing.T) {
 		{
 			name: "FailedTunedReapply",
 			c: ConfigureInstance{
-				ReadFile:    defaultReadFile([]error{nil, nil}, []string{`NAME="Red Hat Enterprise Linux"`, string(googleX5TunedConf)}),
+				ReadFile:    defaultReadFile([]error{nil, os.ErrNotExist, nil}, []string{`NAME="Red Hat Enterprise Linux"`, "", string(googleX5TunedConf)}),
 				ExecuteFunc: defaultExecute([]int{0, 0, 0, 1}, []string{"", "", "", ""}),
 				WriteFile:   defaultWriteFile(1),
 				MkdirAll:    defaultMkdirAll(1),
@@ -684,7 +685,7 @@ func TestConfigureX5RHEL(t *testing.T) {
 		{
 			name: "FailedTunedRestart",
 			c: ConfigureInstance{
-				ReadFile:    defaultReadFile([]error{nil, nil}, []string{`NAME="Red Hat Enterprise Linux"`, string(googleX5TunedConf)}),
+				ReadFile:    defaultReadFile([]error{nil, os.ErrNotExist, nil}, []string{`NAME="Red Hat Enterprise Linux"`, "", string(googleX5TunedConf)}),
 				ExecuteFunc: defaultExecute([]int{0, 0, 0, 0, 1}, []string{"", "", "", "Current active profile: google-x5", ""}),
 				WriteFile:   defaultWriteFile(1),
 				MkdirAll:    defaultMkdirAll(1),
@@ -696,7 +697,7 @@ func TestConfigureX5RHEL(t *testing.T) {
 		{
 			name: "FailedTunedVerify",
 			c: ConfigureInstance{
-				ReadFile:    defaultReadFile([]error{nil, nil}, []string{`NAME="Red Hat Enterprise Linux"`, string(googleX5TunedConf)}),
+				ReadFile:    defaultReadFile([]error{nil, os.ErrNotExist, nil}, []string{`NAME="Red Hat Enterprise Linux"`, "", string(googleX5TunedConf)}),
 				ExecuteFunc: defaultExecute([]int{0, 0, 0, 0, 1}, []string{"", "", "", "Current active profile: google-x5", ""}),
 				WriteFile:   defaultWriteFile(1),
 				MkdirAll:    defaultMkdirAll(1),
@@ -707,7 +708,7 @@ func TestConfigureX5RHEL(t *testing.T) {
 		{
 			name: "Success",
 			c: ConfigureInstance{
-				ReadFile:    defaultReadFile([]error{nil, nil}, []string{`NAME="Red Hat Enterprise Linux"`, string(googleX5Conf)}),
+				ReadFile:    defaultReadFile([]error{nil, os.ErrNotExist, nil}, []string{`NAME="Red Hat Enterprise Linux"`, "", string(googleX5Conf)}),
 				ExecuteFunc: defaultExecute([]int{0, 0, 0, 0, 0, 0, 0}, []string{"", "", "", "", "Current active profile: google-x5", "", ""}),
 				WriteFile:   defaultWriteFile(1),
 				MkdirAll:    defaultMkdirAll(1),
@@ -942,5 +943,111 @@ func TestDescribeX5(t *testing.T) {
 		if !strings.Contains(got, `"series": "X5"`) || !strings.Contains(got, `"TunedProfile"`) {
 			t.Errorf("describeX5(RHEL_JSON) output missing expected json fields, got: %q", got)
 		}
+		if !strings.Contains(got, `"/etc/tuned/google-x5/tuned.conf"`) {
+			t.Errorf("describeX5(RHEL_JSON) output missing legacy tuned target_file, got: %q", got)
+		}
 	})
+
+	t.Run("RHEL10_JSON", func(t *testing.T) {
+		c := ConfigureInstance{
+			Format: "json",
+			ReadFile: func(path string) ([]byte, error) {
+				switch path {
+				case "/etc/os-release":
+					return []byte("NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"10.0\"\n"), nil
+				case tunedMainConfPath:
+					return []byte("profile_dirs = /usr/lib/tuned/profiles,/etc/tuned/profiles\n"), nil
+				default:
+					return []byte("DefaultTimeoutStartSec=300s\n"), nil
+				}
+			},
+			ExecuteFunc: func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
+				return commandlineexecutor.Result{StdOut: "active"}
+			},
+		}
+		status, got := c.describeX5(ctx)
+		if status != subcommands.ExitSuccess {
+			t.Errorf("describeX5(RHEL10_JSON) status = %v, want ExitSuccess", status)
+		}
+		if !strings.Contains(got, `"/etc/tuned/profiles/google-x5/tuned.conf"`) {
+			t.Errorf("describeX5(RHEL10_JSON) output missing RHEL 10 tuned target_file, got: %q", got)
+		}
+	})
+}
+
+func TestConfigureX5RHELTunedPath(t *testing.T) {
+	tests := []struct {
+		name      string
+		osRelease string
+		mainConf  string
+		mainErr   error
+		wantDir   string
+		wantPath  string
+	}{
+		{
+			name:      "RHEL9LegacyPath",
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"9.6\"\n",
+			mainErr:   os.ErrNotExist,
+			wantDir:   "/etc/tuned/google-x5",
+			wantPath:  "/etc/tuned/google-x5/tuned.conf",
+		},
+		{
+			name:      "RHEL10ProfilesPathFromOSRelease",
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"10.0\"\n",
+			mainErr:   os.ErrNotExist,
+			wantDir:   "/etc/tuned/profiles/google-x5",
+			wantPath:  "/etc/tuned/profiles/google-x5/tuned.conf",
+		},
+		{
+			name:      "RHEL10ProfilesPathFromMainConf",
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"10.0\"\n",
+			mainConf:  "profile_dirs = /usr/lib/tuned/profiles,/etc/tuned/profiles\n",
+			wantDir:   "/etc/tuned/profiles/google-x5",
+			wantPath:  "/etc/tuned/profiles/google-x5/tuned.conf",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotMkdirPath, gotWrittenPath string
+			c := ConfigureInstance{
+				Apply: true,
+				ReadFile: func(p string) ([]byte, error) {
+					switch p {
+					case "/etc/os-release":
+						return []byte(tc.osRelease), nil
+					case tunedMainConfPath:
+						return []byte(tc.mainConf), tc.mainErr
+					default:
+						return nil, os.ErrNotExist
+					}
+				},
+				MkdirAll: func(p string, _ os.FileMode) error {
+					gotMkdirPath = p
+					return nil
+				},
+				WriteFile: func(p string, _ []byte, _ os.FileMode) error {
+					gotWrittenPath = p
+					return nil
+				},
+				ExecuteFunc: defaultExecute(
+					[]int{0, 0, 0, 0, 0, 0, 0},
+					[]string{"", "", "", "", "Current active profile: google-x5", "", ""},
+				),
+			}
+			got, err := c.configureX5RHEL(context.Background())
+			if err != nil {
+				t.Fatalf("configureX5RHEL() unexpected error: %v", err)
+			}
+			if !got {
+				t.Errorf("configureX5RHEL() = false, want true")
+			}
+			if gotMkdirPath != tc.wantDir {
+				t.Errorf("MkdirAll path = %q, want %q", gotMkdirPath, tc.wantDir)
+			}
+			if gotWrittenPath != tc.wantPath {
+				t.Errorf("WriteFile path = %q, want %q", gotWrittenPath, tc.wantPath)
+			}
+		})
+	}
 }

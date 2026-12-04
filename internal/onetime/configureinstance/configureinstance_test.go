@@ -1359,3 +1359,155 @@ func TestRunSetDefaultsApplied(t *testing.T) {
 		t.Errorf("c.TimeoutSec = %d, want 300", c.TimeoutSec)
 	}
 }
+
+func TestTunedProfilePath(t *testing.T) {
+	tests := []struct {
+		name      string
+		mainConf  string
+		mainErr   error
+		osRelease string
+		profile   string
+		want      string
+	}{
+		{
+			name:      "MainConfProfilesDirComma",
+			mainConf:  "profile_dirs = /usr/lib/tuned/profiles,/etc/tuned/profiles\n",
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"9.4\"\n",
+			profile:   "google-x4",
+			want:      "/etc/tuned/profiles/google-x4/tuned.conf",
+		},
+		{
+			name:      "MainConfLegacyDirSemicolon",
+			mainConf:  "profile_dirs = /usr/lib/tuned;/etc/tuned\n",
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"10.0\"\n",
+			profile:   "google-x4",
+			want:      "/etc/tuned/google-x4/tuned.conf",
+		},
+		{
+			name:      "MainConfTrailingSlash",
+			mainConf:  "profile_dirs = /usr/lib/tuned/profiles, /etc/tuned/profiles/\n",
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"9.4\"\n",
+			profile:   "google-x5",
+			want:      "/etc/tuned/profiles/google-x5/tuned.conf",
+		},
+		{
+			name:      "MainConfPrecedenceProfilesLastWins",
+			mainConf:  "profile_dirs = /etc/tuned,/etc/tuned/profiles\n",
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"9.4\"\n",
+			profile:   "google-x4",
+			want:      "/etc/tuned/profiles/google-x4/tuned.conf",
+		},
+		{
+			name:      "MainConfPrecedenceLegacyLastWins",
+			mainConf:  "profile_dirs = /etc/tuned/profiles,/etc/tuned\n",
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"10.0\"\n",
+			profile:   "google-x4",
+			want:      "/etc/tuned/google-x4/tuned.conf",
+		},
+		{
+			name:      "MainConfCommentedFallbackRHEL10",
+			mainConf:  "# profile_dirs = /usr/lib/tuned,/etc/tuned\n; profile_dirs = /etc/tuned\n",
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"10.0\"\n",
+			profile:   "google-x4",
+			want:      "/etc/tuned/profiles/google-x4/tuned.conf",
+		},
+		{
+			name: "MainConfIgnoresOtherKeysAndBlankLines",
+			mainConf: strings.Join([]string{
+				"[main]",
+				"",
+				"# profile_dirs = /etc/tuned",
+				"; profile_dirs = /etc/tuned",
+				"other_dir = /etc/tuned",
+				"profile_dirs = /usr/lib/tuned/profiles,/etc/tuned/profiles",
+			}, "\n"),
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"9.4\"\n",
+			profile:   "google-x4",
+			want:      "/etc/tuned/profiles/google-x4/tuned.conf",
+		},
+		{
+			name:      "MainConfOtherKeyOnlyFallbackRHEL10",
+			mainConf:  "other_dir = /etc/tuned\n",
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"10.0\"\n",
+			profile:   "google-x4",
+			want:      "/etc/tuned/profiles/google-x4/tuned.conf",
+		},
+		{
+			name:      "MainConfMissingRHEL10",
+			mainErr:   os.ErrNotExist,
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"10.0\"\n",
+			profile:   "google-x4",
+			want:      "/etc/tuned/profiles/google-x4/tuned.conf",
+		},
+		{
+			name:      "MainConfMissingRHEL101",
+			mainErr:   os.ErrNotExist,
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"10.1\"\n",
+			profile:   "google-x5",
+			want:      "/etc/tuned/profiles/google-x5/tuned.conf",
+		},
+		{
+			name:      "MainConfMissingRHEL96",
+			mainErr:   os.ErrNotExist,
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"9.6\"\n",
+			profile:   "google-x4",
+			want:      "/etc/tuned/google-x4/tuned.conf",
+		},
+		{
+			name:      "MainConfMissingRHEL810",
+			mainErr:   os.ErrNotExist,
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"8.10\"\n",
+			profile:   "google-x4",
+			want:      "/etc/tuned/google-x4/tuned.conf",
+		},
+		{
+			name:      "MainConfMissingInvalidVersion",
+			mainErr:   os.ErrNotExist,
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"invalid\"\n",
+			profile:   "google-x4",
+			want:      "/etc/tuned/google-x4/tuned.conf",
+		},
+		{
+			name:      "MainConfMissingNoVersion",
+			mainErr:   os.ErrNotExist,
+			osRelease: "NAME=\"Red Hat Enterprise Linux\"\n",
+			profile:   "google-x4",
+			want:      "/etc/tuned/google-x4/tuned.conf",
+		},
+		{
+			name:      "MainConfMissingNonRHEL",
+			mainErr:   os.ErrNotExist,
+			osRelease: "NAME=\"SLES\"\nVERSION_ID=\"15.6\"\n",
+			profile:   "google-x4",
+			want:      "/etc/tuned/google-x4/tuned.conf",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := ConfigureInstance{
+				ReadFile: func(p string) ([]byte, error) {
+					if p == tunedMainConfPath {
+						return []byte(tc.mainConf), tc.mainErr
+					}
+					return nil, os.ErrNotExist
+				},
+			}
+			got := c.tunedProfilePath(context.Background(), tc.osRelease, tc.profile)
+			if got != tc.want {
+				t.Errorf("tunedProfilePath(%q, %q) = %q, want %q", tc.osRelease, tc.profile, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("DefaultReadFile", func(t *testing.T) {
+		c := ConfigureInstance{}
+		got := c.tunedProfilePath(context.Background(), "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"10.0\"\n", "google-x4")
+		if c.ReadFile == nil {
+			t.Errorf("tunedProfilePath() left ReadFile nil, want os.ReadFile initialized")
+		}
+		if !strings.HasSuffix(got, "/google-x4/tuned.conf") {
+			t.Errorf("tunedProfilePath() = %q, want suffix /google-x4/tuned.conf", got)
+		}
+	})
+}

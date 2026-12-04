@@ -317,7 +317,8 @@ func (c *ConfigureInstance) configureX4RHEL(ctx context.Context) (bool, error) {
 	if err := c.tunedService(ctx); err != nil {
 		return false, err
 	}
-	tunedReapply, err := c.checkAndRegenerateFile(ctx, "/etc/tuned/google-x4/tuned.conf", googleX4TunedConf)
+	tunedConf := c.tunedProfilePath(ctx, string(osRelease), "google-x4")
+	tunedReapply, err := c.checkAndRegenerateFile(ctx, tunedConf, googleX4TunedConf)
 	if err != nil {
 		return false, err
 	}
@@ -479,7 +480,7 @@ func (c *ConfigureInstance) describeX4(ctx context.Context) (subcommands.ExitSta
 	targetConfFile := "/etc/saptune/extra/google-x4.conf"
 	confBytes := googleX4Conf
 	if strings.Contains(osRelease, "Red Hat Enterprise Linux") {
-		targetConfFile = "/etc/tuned/google-x4/tuned.conf"
+		targetConfFile = c.tunedProfilePath(ctx, osRelease, "google-x4")
 		confBytes = googleX4TunedConf
 	}
 
