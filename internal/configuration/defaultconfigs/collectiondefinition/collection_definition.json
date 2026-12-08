@@ -902,11 +902,11 @@
           "and_eval_rules": {
             "eval_rules": [
               {
-                "output_contains": "true"
+                "output_starts_with": "load_table_numa_aware"
               }
             ],
             "if_true": {
-              "value_from_literal": "true"
+              "value_from_regex": "load_table_numa_aware\\s?=\\s?(\\w+)"
             },
             "if_false": {
               "value_from_literal": "false"
