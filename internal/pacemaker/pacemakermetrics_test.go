@@ -259,7 +259,7 @@ func wantDefaultPacemakerMetrics(ts *timestamppb.Timestamp, pacemakerExists floa
 		"fence_agent_compute_api_access":    "false",
 		"fence_agent_logging_api_access":    "false",
 		"location_preference_set":           locationPref,
-		"maintenance_mode_active":           "true",
+		"maintenance_mode_active":           "false",
 		"stonith_enabled":                   "",
 		"stonith_timeout":                   "",
 		"ascs_instance":                     "",
@@ -401,7 +401,7 @@ func wantClonePacemakerMetrics(ts *timestamppb.Timestamp, pacemakerExists float6
 		"fence_agent_compute_api_access":     "false",
 		"fence_agent_logging_api_access":     "false",
 		"location_preference_set":            locationPref,
-		"maintenance_mode_active":            "true",
+		"maintenance_mode_active":            "false",
 		"resource_stickiness":                "1000",
 		"saphana_demote_timeout":             "3600",
 		"saphana_promote_timeout":            "3600",
@@ -480,7 +480,7 @@ func wantSuccessfulAccessPacemakerMetrics(ts *timestamppb.Timestamp, pacemakerEx
 		"fence_agent_compute_api_access":    "true",
 		"fence_agent_logging_api_access":    "true",
 		"location_preference_set":           locationPref,
-		"maintenance_mode_active":           "true",
+		"maintenance_mode_active":           "false",
 		"stonith_enabled":                   "",
 		"stonith_timeout":                   "",
 		"ascs_instance":                     "",
@@ -686,64 +686,124 @@ func TestSetPacemakerAPIAccess(t *testing.T) {
 	}
 }
 
+func TestIsPacemakerTruthy(t *testing.T) {
+	tests := []struct {
+		name string
+		val  string
+		want bool
+	}{
+		{name: "True", val: "true", want: true},
+		{name: "TrueUpperCase", val: "TRUE", want: true},
+		{name: "Yes", val: "yes", want: true},
+		{name: "YesMixedCaseWithSpaces", val: "  Yes  ", want: true},
+		{name: "On", val: "on", want: true},
+		{name: "One", val: "1", want: true},
+		{name: "False", val: "false", want: false},
+		{name: "No", val: "no", want: false},
+		{name: "Off", val: "off", want: false},
+		{name: "Zero", val: "0", want: false},
+		{name: "Empty", val: "", want: false},
+		{name: "Invalid", val: "enabled", want: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := isPacemakerTruthy(test.val); got != test.want {
+				t.Errorf("isPacemakerTruthy(%q) = %v, want %v", test.val, got, test.want)
+			}
+		})
+	}
+}
+
 func TestSetPacemakerMaintenanceMode(t *testing.T) {
 	tests := []struct {
-		name         string
-		exec         commandlineexecutor.Execute
-		crmAvailable bool
-		want         map[string]string
+		name string
+		cib  *CIB
+		want map[string]string
 	}{
 		{
-			name: "TestMaintenanceModeCRMAvailable",
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: "Maintenance mode ready",
-					StdErr: "",
-				}
-			},
-			crmAvailable: true,
-			want:         map[string]string{"maintenance_mode_active": "true"},
+			name: "NilCIB",
+			cib:  nil,
+			want: map[string]string{"maintenance_mode_active": "false"},
 		},
 		{
-			name: "TestMaintenanceModeNotCRMUnavailable",
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: "Maintenance mode ready",
-					StdErr: "",
-				}
+			name: "MaintenanceModeAbsent",
+			cib: &CIB{
+				Configuration: Configuration{
+					CRMConfig: CRMConfig{
+						ClusterPropertySets: []ClusterPropertySet{
+							{
+								ID: "cib-bootstrap-options",
+								NVPairs: []NVPair{
+									{Name: "stonith-enabled", Value: "true"},
+								},
+							},
+						},
+					},
+				},
 			},
-			crmAvailable: false,
-			want:         map[string]string{"maintenance_mode_active": "true"},
+			want: map[string]string{"maintenance_mode_active": "false"},
 		},
 		{
-			name: "TestMaintenanceModeError",
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: "",
-					StdErr: "",
-					Error:  errors.New("cannot run sh, access denied"),
-				}
+			name: "NonBootstrapPropertySetIgnored",
+			cib: &CIB{
+				Configuration: Configuration{
+					CRMConfig: CRMConfig{
+						ClusterPropertySets: []ClusterPropertySet{
+							{
+								ID: "custom-options",
+								NVPairs: []NVPair{
+									{Name: "maintenance-mode", Value: "true"},
+								},
+							},
+						},
+					},
+				},
 			},
-			crmAvailable: true,
-			want:         map[string]string{"maintenance_mode_active": "false"},
+			want: map[string]string{"maintenance_mode_active": "false"},
 		},
 		{
-			name: "TestMaintenanceModeNotEnabled",
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: "",
-					StdErr: "",
-				}
+			name: "MaintenanceModeFalsy",
+			cib: &CIB{
+				Configuration: Configuration{
+					CRMConfig: CRMConfig{
+						ClusterPropertySets: []ClusterPropertySet{
+							{
+								ID: "cib-bootstrap-options",
+								NVPairs: []NVPair{
+									{Name: "maintenance-mode", Value: "false"},
+								},
+							},
+						},
+					},
+				},
 			},
-			crmAvailable: true,
-			want:         map[string]string{"maintenance_mode_active": "false"},
+			want: map[string]string{"maintenance_mode_active": "false"},
+		},
+		{
+			name: "MaintenanceModeTruthy",
+			cib: &CIB{
+				Configuration: Configuration{
+					CRMConfig: CRMConfig{
+						ClusterPropertySets: []ClusterPropertySet{
+							{
+								ID: "cib-bootstrap-options",
+								NVPairs: []NVPair{
+									{Name: "maintenance-mode", Value: "true"},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: map[string]string{"maintenance_mode_active": "true"},
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			got := map[string]string{}
-			setPacemakerMaintenanceMode(context.Background(), got, test.crmAvailable, test.exec)
+			setPacemakerMaintenanceMode(t.Context(), got, test.cib)
 
 			if diff := cmp.Diff(test.want, got); diff != "" {
 				t.Errorf("setPacemakerMaintenanceMode() returned unexpected metric labels diff (-want +got):\n%s", diff)
@@ -1737,7 +1797,7 @@ func TestCollectPacemakerMetrics(t *testing.T) {
 			locationPref:        "false",
 		},
 		{
-			name:       "LocationPref",
+			name:       "LocationPrefAndMaintenanceMode",
 			osVendorID: "sles",
 			exec: func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
 				if params.Executable == "rpm" {

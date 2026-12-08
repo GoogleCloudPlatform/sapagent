@@ -22,7 +22,7 @@ limitations under the License.
         <nvpair id="cib-bootstrap-options-dc-version" name="dc-version" value="2.0.5+20201202.ba59be712-150300.4.16.1-2.0.5+20201202.ba59be712"/>
         <nvpair id="cib-bootstrap-options-cluster-infrastructure" name="cluster-infrastructure" value="corosync"/>
         <nvpair id="cib-bootstrap-options-cluster-name" name="cluster-name" value="hacluster"/>
-        <nvpair name="maintenance-mode" value="false" id="cib-bootstrap-options-maintenance-mode"/>
+        <nvpair name="maintenance-mode" value="on" id="cib-bootstrap-options-maintenance-mode"/>
         <nvpair name="stonith-timeout" value="300s" id="cib-bootstrap-options-stonith-timeout"/>
         <nvpair name="stonith-enabled" value="true" id="cib-bootstrap-options-stonith-enabled"/>
       </cluster_property_set>
