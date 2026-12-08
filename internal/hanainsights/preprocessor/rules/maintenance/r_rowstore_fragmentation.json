@@ -8,7 +8,7 @@
   "queries": [
     {
       "name": "q_rowstore_fragmentation",
-      "sql": "SELECT VALUE FROM M_INIFILE_CONTENTS WHERE FILE_NAME = 'indexserver.ini' AND SECTION= 'row_engine' AND KEY = 'automatic_reorg_threshold' AND VALUE > '0' ORDER BY CASE LAYER_NAME WHEN 'HOST' THEN 1 WHEN 'DATABASE' THEN 2 WHEN 'SYSTEM' THEN 3 WHEN 'DEFAULT' THEN 4 ELSE 5 END LIMIT 1",
+      "sql": "SELECT VALUE FROM M_INIFILE_CONTENTS WHERE FILE_NAME = 'indexserver.ini' AND SECTION= 'row_engine' AND KEY = 'automatic_reorg_threshold' ORDER BY CASE LAYER_NAME WHEN 'HOST' THEN 1 WHEN 'DATABASE' THEN 2 WHEN 'SYSTEM' THEN 3 WHEN 'DEFAULT' THEN 4 ELSE 5 END LIMIT 1",
       "columns": ["VALUE"]
     }
   ],
@@ -36,13 +36,13 @@
           {
             "lhs": "q_rowstore_fragmentation:VALUE",
             "operation": "GT",
-            "rhs": "30"
+            "rhs": "60"
           }
         ]
       },
       "actions": [
         {
-          "description": "The current value of the parameter is greater than 30. To improve the overall performance, you should consider reviewing the automatic_reorg_threshold parameter and lowering its value."
+          "description": "The current value of the parameter is greater than 60. To improve the overall performance, you should consider reviewing the automatic_reorg_threshold parameter and lowering its value."
         }
       ],
       "references": [
