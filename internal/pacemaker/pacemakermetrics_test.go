@@ -2918,21 +2918,15 @@ func TestCollectASCSVirtualIP(t *testing.T) {
 				switch {
 				case strings.Contains(params.ArgsToSplit, "/usr/sap/sapservices"):
 					return commandlineexecutor.Result{
-						StdOut:   "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ERS12_testers12 -D -u nw1adm\n",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ERS12_testers12 -D -u nw1adm\n",
 					}
 				case strings.Contains(params.ArgsToSplit, "^enq/serverhost"):
 					return commandlineexecutor.Result{
-						StdOut:   "enq/serverhost=12.123.123.12\n",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "enq/serverhost=12.123.123.12\n",
 					}
 				case strings.Contains(params.ArgsToSplit, "^enq/replicatorhost"):
 					return commandlineexecutor.Result{
-						StdOut:   "enq/replicatorhost=12.123.123.23\n",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "enq/replicatorhost=12.123.123.23\n",
 					}
 				}
 				return commandlineexecutor.Result{}
@@ -2952,15 +2946,11 @@ func TestCollectASCSVirtualIP(t *testing.T) {
 				switch {
 				case strings.Contains(params.ArgsToSplit, "/usr/sap/sapservices"):
 					return commandlineexecutor.Result{
-						StdOut:   "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
 					}
 				case strings.Contains(params.ArgsToSplit, "^enque/serverhost"):
 					return commandlineexecutor.Result{
-						StdOut:   "enq/serverhost=12.123.123.12\n",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "enq/serverhost=12.123.123.12\n",
 					}
 				}
 				return commandlineexecutor.Result{}
@@ -2975,20 +2965,70 @@ func TestCollectASCSVirtualIP(t *testing.T) {
 			},
 		},
 		{
+			name: "J2EEFallback",
+			exec: func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
+				switch {
+				case strings.Contains(params.ArgsToSplit, "/usr/sap/sapservices"):
+					return commandlineexecutor.Result{
+						StdOut: "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
+					}
+				case strings.Contains(params.ArgsToSplit, "^enque/serverhost"):
+					return commandlineexecutor.Result{}
+				case strings.Contains(params.ArgsToSplit, "^j2ee/scs/host"):
+					return commandlineexecutor.Result{
+						StdOut: "j2ee/scs/host=12.123.123.13\n",
+					}
+				}
+				return commandlineexecutor.Result{}
+			},
+			labels: map[string]string{
+				"enqueue_server": "ENSA1",
+			},
+			want: map[string]string{
+				"ascs_virtual_ip": "12.123.123.13",
+				"ers_virtual_ip":  "",
+				"enqueue_server":  "ENSA1",
+			},
+		},
+		{
+			name: "ABAPFallback",
+			exec: func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
+				switch {
+				case strings.Contains(params.ArgsToSplit, "/usr/sap/sapservices"):
+					return commandlineexecutor.Result{
+						StdOut: "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
+					}
+				case strings.Contains(params.ArgsToSplit, "^enque/serverhost"):
+					return commandlineexecutor.Result{
+						StdOut: "enq/serverhost=$(SAPLOCALHOST)",
+					}
+				case strings.Contains(params.ArgsToSplit, "^j2ee/scs/host"):
+					return commandlineexecutor.Result{
+						StdOut: "j2ee/scs/host=12.123.123.13\n",
+					}
+				}
+				return commandlineexecutor.Result{}
+			},
+			labels: map[string]string{
+				"enqueue_server": "ENSA1",
+			},
+			want: map[string]string{
+				"ascs_virtual_ip": "12.123.123.13",
+				"ers_virtual_ip":  "",
+				"enqueue_server":  "ENSA1",
+			},
+		},
+		{
 			name: "InvalidEnqueueServer",
 			exec: func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
 				switch {
 				case strings.Contains(params.ArgsToSplit, "/usr/sap/sapservices"):
 					return commandlineexecutor.Result{
-						StdOut:   "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
 					}
 				case strings.Contains(params.ArgsToSplit, "/profile/DEFAULT.PFL"):
 					return commandlineexecutor.Result{
-						StdOut:   "enq/serverhost=12.123.123.12\n",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "enq/serverhost=12.123.123.12\n",
 					}
 				}
 				return commandlineexecutor.Result{}
@@ -3008,15 +3048,11 @@ func TestCollectASCSVirtualIP(t *testing.T) {
 				switch {
 				case strings.Contains(params.ArgsToSplit, "/usr/sap/sapservices"):
 					return commandlineexecutor.Result{
-						StdOut:   "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
 					}
 				case strings.Contains(params.ArgsToSplit, "/profile/DEFAULT.PFL"):
 					return commandlineexecutor.Result{
-						StdOut:   "enq/serverhost=12.123.123.12\n",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "enq/serverhost=12.123.123.12\n",
 					}
 				}
 				return commandlineexecutor.Result{}
@@ -3036,15 +3072,11 @@ func TestCollectASCSVirtualIP(t *testing.T) {
 				switch {
 				case strings.Contains(params.ArgsToSplit, "/usr/sap/sapservices"):
 					return commandlineexecutor.Result{
-						StdOut:   "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
 					}
 				case strings.Contains(params.ArgsToSplit, "^enque/serverhost"):
 					return commandlineexecutor.Result{
-						StdOut:   "enq/serverhost=sapxapp21\n",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "enq/serverhost=sapxapp21\n",
 					}
 				}
 				return commandlineexecutor.Result{}
@@ -3064,9 +3096,7 @@ func TestCollectASCSVirtualIP(t *testing.T) {
 				switch {
 				case strings.Contains(params.ArgsToSplit, "/usr/sap/sapservices"):
 					return commandlineexecutor.Result{
-						StdOut:   "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
 					}
 				case strings.Contains(params.ArgsToSplit, "/profile/DEFAULT.PFL"):
 					return commandlineexecutor.Result{
@@ -3091,15 +3121,11 @@ func TestCollectASCSVirtualIP(t *testing.T) {
 				switch {
 				case strings.Contains(params.ArgsToSplit, "/usr/sap/sapservices"):
 					return commandlineexecutor.Result{
-						StdOut:   "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "sapstartsrv pf=/usr/sap/NW1/SYS/profile/NW1_ASCS12_testascs12 -D -u nw1adm\n",
 					}
 				case strings.Contains(params.ArgsToSplit, "^enq/serverhost"):
 					return commandlineexecutor.Result{
-						StdOut:   "enq/serverhost=",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "enq/serverhost=",
 					}
 				}
 				return commandlineexecutor.Result{}
@@ -3123,9 +3149,7 @@ func TestCollectASCSVirtualIP(t *testing.T) {
 					}
 				case strings.Contains(params.ArgsToSplit, "^enq/serverhost"):
 					return commandlineexecutor.Result{
-						StdOut:   "enq/serverhost=12.123.123.12\n",
-						ExitCode: 0,
-						StdErr:   "",
+						StdOut: "enq/serverhost=12.123.123.12\n",
 					}
 				}
 				return commandlineexecutor.Result{}
