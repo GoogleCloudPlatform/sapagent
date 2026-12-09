@@ -61,12 +61,14 @@ if [ "${COMPILE_PROTOS}" == "TRUE" ] && [ ! -d "workloadagentplatform" ]; then
     find workloadagentplatform/sharedprotos -type f -exec sed -i 's|"sharedprotos|"workloadagentplatform/sharedprotos|g' {} +
 fi
 
-echo "**************  Getting go 1.24.2"
-curl -sLOS https://go.dev/dl/go1.24.2.linux-amd64.tar.gz
+echo "**************  Getting go 1.25.8"
+curl -fsLOS https://go.dev/dl/go1.25.8.linux-amd64.tar.gz
+# Verify against official Go 1.25.8 SHA-256 from https://go.dev/dl/ (update alongside version bumps).
+echo "ceb5e041bbc3893846bd1614d76cb4681c91dadee579426cf21a63f2d7e03be6  go1.25.8.linux-amd64.tar.gz" | sha256sum -c -
 chmod -fR u+rwx /tmp/sapagent || :
 rm -fr /tmp/sapagent
 mkdir -p /tmp/sapagent
-tar -C /tmp/sapagent -xzf go1.24.2.linux-amd64.tar.gz
+tar -C /tmp/sapagent -xzf go1.25.8.linux-amd64.tar.gz
 
 export GOROOT=/tmp/sapagent/go
 export GOPATH=/tmp/sapagent/gopath
