@@ -1818,6 +1818,26 @@ func TestCollectPacemakerMetrics(t *testing.T) {
 			locationPref:        "true",
 		},
 		{
+			name:       "LocationPrefBan",
+			osVendorID: "sles",
+			exec: func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
+				if params.Executable == "rpm" {
+					return commandlineexecutor.Result{}
+				}
+				return commandlineexecutor.Result{
+					StdOut: strings.ReplaceAll(pacemakerClipReferXML, "cli-prefer-", "cli-ban-"),
+				}
+			},
+			exists:              defaultExists,
+			config:              defaultConfiguration,
+			workloadConfig:      collectionDefinition.GetWorkloadValidation(),
+			fileReader:          defaultFileReader,
+			tokenGetter:         defaultToxenGetter,
+			wantPacemakerExists: 1.0,
+			wantPacemakerLabels: wantCLIPreferPacemakerMetrics,
+			locationPref:        "true",
+		},
+		{
 			name:       "CloneMetrics",
 			osVendorID: "rhel",
 			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {

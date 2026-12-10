@@ -253,7 +253,7 @@ func collectPacemakerValAndLabels(ctx context.Context, params Parameters) (float
 	locationPreferenceSet := "false"
 	for _, rscLocation := range rscLocations {
 		idNode := rscLocation.ID
-		if strings.HasPrefix(idNode, "cli-prefer-") {
+		if strings.HasPrefix(idNode, "cli-prefer-") || strings.HasPrefix(idNode, "cli-ban-") {
 			locationPreferenceSet = "true"
 			break
 		}
