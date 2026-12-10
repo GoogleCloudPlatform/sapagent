@@ -1678,7 +1678,7 @@ func TestWorkloadManagerStatus(t *testing.T) {
 				ConfigValues: []*spb.ConfigValue{
 					{Name: "collect_workload_validation_metrics", Value: "false", IsDefault: false},
 					{Name: "config_target_environment", Value: "TARGET_ENVIRONMENT_UNSPECIFIED", IsDefault: false},
-					{Name: "fetch_latest_config", Value: "false", IsDefault: false},
+					{Name: "fetch_latest_config", Value: "false", IsDefault: true},
 					{Name: "workload_validation_db_metrics_frequency", Value: "0", IsDefault: false},
 					{Name: "workload_validation_metrics_frequency", Value: "0", IsDefault: false},
 				},
@@ -1722,7 +1722,7 @@ func TestWorkloadManagerStatus(t *testing.T) {
 				ConfigValues: []*spb.ConfigValue{
 					{Name: "collect_workload_validation_metrics", Value: "true", IsDefault: true},
 					{Name: "config_target_environment", Value: "TARGET_ENVIRONMENT_UNSPECIFIED", IsDefault: false},
-					{Name: "fetch_latest_config", Value: "true", IsDefault: true},
+					{Name: "fetch_latest_config", Value: "true", IsDefault: false},
 					{Name: "workload_validation_db_metrics_frequency", Value: "3600", IsDefault: true},
 					{Name: "workload_validation_metrics_frequency", Value: "300", IsDefault: true},
 				},
@@ -1767,7 +1767,7 @@ func TestWorkloadManagerStatus(t *testing.T) {
 				ConfigValues: []*spb.ConfigValue{
 					{Name: "collect_workload_validation_metrics", Value: "true", IsDefault: true},
 					{Name: "config_target_environment", Value: "PRODUCTION", IsDefault: true},
-					{Name: "fetch_latest_config", Value: "true", IsDefault: true},
+					{Name: "fetch_latest_config", Value: "true", IsDefault: false},
 					{Name: "workload_validation_db_metrics_frequency", Value: "3600", IsDefault: true},
 					{Name: "workload_validation_metrics_frequency", Value: "300", IsDefault: true},
 				},
@@ -1805,7 +1805,7 @@ func TestWorkloadManagerStatus(t *testing.T) {
 				ConfigValues: []*spb.ConfigValue{
 					{Name: "collect_workload_validation_metrics", Value: "true", IsDefault: true},
 					{Name: "config_target_environment", Value: "PRODUCTION", IsDefault: true},
-					{Name: "fetch_latest_config", Value: "true", IsDefault: true},
+					{Name: "fetch_latest_config", Value: "true", IsDefault: false},
 					{Name: "workload_validation_db_metrics_frequency", Value: "3600", IsDefault: true},
 					{Name: "workload_validation_metrics_frequency", Value: "300", IsDefault: true},
 				},
@@ -1861,7 +1861,7 @@ func TestWorkloadManagerStatus(t *testing.T) {
 				ConfigValues: []*spb.ConfigValue{
 					{Name: "collect_workload_validation_metrics", Value: "true", IsDefault: true},
 					{Name: "config_target_environment", Value: "PRODUCTION", IsDefault: true},
-					{Name: "fetch_latest_config", Value: "true", IsDefault: true},
+					{Name: "fetch_latest_config", Value: "true", IsDefault: false},
 					{Name: "workload_validation_db_metrics_frequency", Value: "3600", IsDefault: true},
 					{Name: "workload_validation_metrics_frequency", Value: "300", IsDefault: true},
 				},
@@ -1917,7 +1917,7 @@ func TestWorkloadManagerStatus(t *testing.T) {
 				ConfigValues: []*spb.ConfigValue{
 					{Name: "collect_workload_validation_metrics", Value: "true", IsDefault: true},
 					{Name: "config_target_environment", Value: "PRODUCTION", IsDefault: true},
-					{Name: "fetch_latest_config", Value: "true", IsDefault: true},
+					{Name: "fetch_latest_config", Value: "true", IsDefault: false},
 					{Name: "workload_validation_db_metrics_frequency", Value: "3600", IsDefault: true},
 					{Name: "workload_validation_metrics_frequency", Value: "300", IsDefault: true},
 				},
@@ -2059,7 +2059,7 @@ func TestStatusHandler(t *testing.T) {
 						ConfigValues: []*spb.ConfigValue{
 							{Name: "collect_workload_validation_metrics", Value: "true", IsDefault: true},
 							{Name: "config_target_environment", Value: "PRODUCTION", IsDefault: true},
-							{Name: "fetch_latest_config", Value: "true", IsDefault: true},
+							{Name: "fetch_latest_config", Value: "false", IsDefault: true},
 							{Name: "workload_validation_db_metrics_frequency", Value: "3600", IsDefault: true},
 							{Name: "workload_validation_metrics_frequency", Value: "300", IsDefault: true},
 						},
@@ -2270,7 +2270,7 @@ func TestStatusHandler(t *testing.T) {
 						ConfigValues: []*spb.ConfigValue{
 							{Name: "collect_workload_validation_metrics", Value: "true", IsDefault: true},
 							{Name: "config_target_environment", Value: "PRODUCTION", IsDefault: true},
-							{Name: "fetch_latest_config", Value: "true", IsDefault: true},
+							{Name: "fetch_latest_config", Value: "false", IsDefault: true},
 							{Name: "workload_validation_db_metrics_frequency", Value: "3600", IsDefault: true},
 							{Name: "workload_validation_metrics_frequency", Value: "300", IsDefault: true},
 						},

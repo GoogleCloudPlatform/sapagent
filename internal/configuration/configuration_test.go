@@ -359,7 +359,7 @@ func TestApplyDefaults(t *testing.T) {
 					WorkloadValidationDbMetricsFrequency: 3600,
 					DataWarehouseEndpoint:                "https://workloadmanager-datawarehouse.googleapis.com/",
 					WorkloadValidationCollectionDefinition: &cpb.WorkloadValidationCollectionDefinition{
-						FetchLatestConfig:       &wpb.BoolValue{Value: true},
+						FetchLatestConfig:       &wpb.BoolValue{Value: false},
 						ConfigTargetEnvironment: cpb.TargetEnvironment_PRODUCTION,
 					},
 				},
@@ -398,7 +398,7 @@ func TestApplyDefaults(t *testing.T) {
 					WorkloadValidationDbMetricsFrequency: 3600,
 					DataWarehouseEndpoint:                "https://workloadmanager-datawarehouse.googleapis.com/",
 					WorkloadValidationCollectionDefinition: &cpb.WorkloadValidationCollectionDefinition{
-						FetchLatestConfig:       &wpb.BoolValue{Value: true},
+						FetchLatestConfig:       &wpb.BoolValue{Value: false},
 						ConfigTargetEnvironment: cpb.TargetEnvironment_PRODUCTION,
 					},
 				},
@@ -419,6 +419,9 @@ func TestApplyDefaults(t *testing.T) {
 					CollectProcessMetrics:            true,
 					CollectAgentMetrics:              true,
 					DataWarehouseEndpoint:            "https://other-workloadmanager-datawarehouse.googleapis.com/",
+					WorkloadValidationCollectionDefinition: &cpb.WorkloadValidationCollectionDefinition{
+						FetchLatestConfig: &wpb.BoolValue{Value: true},
+					},
 				},
 				DiscoveryConfiguration: &cpb.DiscoveryConfiguration{
 					EnableDiscovery:                &wpb.BoolValue{Value: false},
@@ -490,7 +493,7 @@ func TestApplyDefaults(t *testing.T) {
 					WorkloadValidationDbMetricsFrequency: 3600,
 					DataWarehouseEndpoint:                "https://workloadmanager-datawarehouse.googleapis.com/",
 					WorkloadValidationCollectionDefinition: &cpb.WorkloadValidationCollectionDefinition{
-						FetchLatestConfig:       &wpb.BoolValue{Value: true},
+						FetchLatestConfig:       &wpb.BoolValue{Value: false},
 						ConfigTargetEnvironment: cpb.TargetEnvironment_PRODUCTION,
 					},
 				},
@@ -556,7 +559,7 @@ func TestApplyDefaults(t *testing.T) {
 					WorkloadValidationDbMetricsFrequency: 3600,
 					DataWarehouseEndpoint:                "https://workloadmanager-datawarehouse.googleapis.com/",
 					WorkloadValidationCollectionDefinition: &cpb.WorkloadValidationCollectionDefinition{
-						FetchLatestConfig:       &wpb.BoolValue{Value: true},
+						FetchLatestConfig:       &wpb.BoolValue{Value: false},
 						ConfigTargetEnvironment: cpb.TargetEnvironment_PRODUCTION,
 					},
 				},
@@ -583,7 +586,7 @@ func TestApplyDefaults(t *testing.T) {
 					WorkloadValidationDbMetricsFrequency: 3600,
 					DataWarehouseEndpoint:                "https://workloadmanager-datawarehouse.googleapis.com/",
 					WorkloadValidationCollectionDefinition: &cpb.WorkloadValidationCollectionDefinition{
-						FetchLatestConfig:       &wpb.BoolValue{Value: true},
+						FetchLatestConfig:       &wpb.BoolValue{Value: false},
 						ConfigTargetEnvironment: cpb.TargetEnvironment_PRODUCTION,
 					},
 				},
@@ -614,7 +617,7 @@ func TestApplyDefaults(t *testing.T) {
 					WorkloadValidationDbMetricsFrequency: 3600,
 					DataWarehouseEndpoint:                "https://workloadmanager-datawarehouse.googleapis.com/",
 					WorkloadValidationCollectionDefinition: &cpb.WorkloadValidationCollectionDefinition{
-						FetchLatestConfig:       &wpb.BoolValue{Value: true},
+						FetchLatestConfig:       &wpb.BoolValue{Value: false},
 						ConfigTargetEnvironment: cpb.TargetEnvironment_PRODUCTION,
 					},
 				},
@@ -649,7 +652,7 @@ func TestApplyDefaults(t *testing.T) {
 					WorkloadValidationDbMetricsFrequency: 3600,
 					DataWarehouseEndpoint:                "https://workloadmanager-datawarehouse.googleapis.com/",
 					WorkloadValidationCollectionDefinition: &cpb.WorkloadValidationCollectionDefinition{
-						FetchLatestConfig:       &wpb.BoolValue{Value: true},
+						FetchLatestConfig:       &wpb.BoolValue{Value: false},
 						ConfigTargetEnvironment: cpb.TargetEnvironment_PRODUCTION,
 					},
 				},
@@ -684,7 +687,7 @@ func TestApplyDefaults(t *testing.T) {
 					WorkloadValidationDbMetricsFrequency: 3600,
 					DataWarehouseEndpoint:                "https://workloadmanager-datawarehouse.googleapis.com/",
 					WorkloadValidationCollectionDefinition: &cpb.WorkloadValidationCollectionDefinition{
-						FetchLatestConfig:       &wpb.BoolValue{Value: true},
+						FetchLatestConfig:       &wpb.BoolValue{Value: false},
 						ConfigTargetEnvironment: cpb.TargetEnvironment_PRODUCTION,
 					},
 				},
@@ -719,7 +722,7 @@ func TestApplyDefaults(t *testing.T) {
 					WorkloadValidationDbMetricsFrequency: 3600,
 					DataWarehouseEndpoint:                "https://workloadmanager-datawarehouse.googleapis.com/",
 					WorkloadValidationCollectionDefinition: &cpb.WorkloadValidationCollectionDefinition{
-						FetchLatestConfig:       &wpb.BoolValue{Value: true},
+						FetchLatestConfig:       &wpb.BoolValue{Value: false},
 						ConfigTargetEnvironment: cpb.TargetEnvironment_PRODUCTION,
 					},
 				},
@@ -754,7 +757,7 @@ func TestApplyDefaults(t *testing.T) {
 					WorkloadValidationDbMetricsFrequency: 3600,
 					DataWarehouseEndpoint:                "https://workloadmanager-datawarehouse.googleapis.com/",
 					WorkloadValidationCollectionDefinition: &cpb.WorkloadValidationCollectionDefinition{
-						FetchLatestConfig:       &wpb.BoolValue{Value: true},
+						FetchLatestConfig:       &wpb.BoolValue{Value: false},
 						ConfigTargetEnvironment: cpb.TargetEnvironment_PRODUCTION,
 					},
 				},

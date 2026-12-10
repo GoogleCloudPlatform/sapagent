@@ -290,11 +290,14 @@ func (d *Daemon) startServices(ctx context.Context, cancel context.CancelFunc, g
 	chs := []chan<- *cdpb.CollectionDefinition{chWLM}
 
 	cdCtx := log.SetCtx(ctx, "context", "CollectionDefinition")
-	cdHeartbeatSpec, err := healthMonitor.Register(collectionDefinitionName)
-	if err != nil {
-		log.CtxLogger(cdCtx).Errorw("Failed to register collection definition health monitor", "error", err)
-		usagemetrics.Error(usagemetrics.HeartbeatMonitorRegistrationFailure)
-		return
+	var cdHeartbeatSpec *heartbeat.Spec
+	if d.config.GetCollectionConfiguration().GetCollectWorkloadValidationMetrics().GetValue() && d.config.GetCollectionConfiguration().GetWorkloadValidationCollectionDefinition().GetFetchLatestConfig().GetValue() {
+		cdHeartbeatSpec, err = healthMonitor.Register(collectionDefinitionName)
+		if err != nil {
+			log.CtxLogger(cdCtx).Errorw("Failed to register collection definition health monitor", "error", err)
+			usagemetrics.Error(usagemetrics.HeartbeatMonitorRegistrationFailure)
+			return
+		}
 	}
 	cd := collectiondefinition.Start(cdCtx, chs, collectiondefinition.StartOptions{
 		HeartbeatSpec: cdHeartbeatSpec,

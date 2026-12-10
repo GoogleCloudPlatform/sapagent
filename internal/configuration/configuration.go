@@ -297,7 +297,7 @@ func applyDefaultCollectionConfiguration(configFromFile *cpb.CollectionConfigura
 	}
 	if cc.GetWorkloadValidationCollectionDefinition() == nil {
 		cc.WorkloadValidationCollectionDefinition = &cpb.WorkloadValidationCollectionDefinition{
-			FetchLatestConfig:       &wpb.BoolValue{Value: true},
+			FetchLatestConfig:       &wpb.BoolValue{Value: false},
 			ConfigTargetEnvironment: cpb.TargetEnvironment_PRODUCTION,
 		}
 	}
@@ -305,7 +305,7 @@ func applyDefaultCollectionConfiguration(configFromFile *cpb.CollectionConfigura
 		cc.WorkloadValidationCollectionDefinition.ConfigTargetEnvironment = cpb.TargetEnvironment_PRODUCTION
 	}
 	if cc.GetWorkloadValidationCollectionDefinition().GetFetchLatestConfig() == nil {
-		cc.WorkloadValidationCollectionDefinition.FetchLatestConfig = &wpb.BoolValue{Value: true}
+		cc.WorkloadValidationCollectionDefinition.FetchLatestConfig = &wpb.BoolValue{Value: false}
 	}
 	return cc
 }
