@@ -260,16 +260,19 @@ func collectPacemakerValAndLabels(ctx context.Context, params Parameters) (float
 	}
 	labels["location_preference_set"] = locationPreferenceSet
 
-	rscOptionNvPairs := pacemakerDocument.Configuration.RSCDefaults.NVPairs
-	setLabelsForRSCNVPairs(labels, rscOptionNvPairs, "migration-threshold")
-	setLabelsForRSCNVPairs(labels, rscOptionNvPairs, "resource-stickiness")
-
 	// Aggregate resources specified as <clone> or <master> into a single slice.
 	// This is necessary because of differences in the Pacemaker XML config
 	// between RHEL and SLES.
 	var cloneResources []Clone
 	cloneResources = append(cloneResources, pacemakerDocument.Configuration.Resources.Clone...)
 	cloneResources = append(cloneResources, pacemakerDocument.Configuration.Resources.Master)
+
+	rscOptionNvPairs := pacemakerDocument.Configuration.RSCDefaults.NVPairs
+	hanaMetaAttrs := hanaCloneMetaAttrs(cloneResources)
+	for _, attr := range []string{"migration-threshold", "resource-stickiness"} {
+		setLabelsForRSCNVPairs(labels, rscOptionNvPairs, attr)
+		setLabelsForRSCNVPairs(labels, hanaMetaAttrs, attr)
+	}
 
 	var clonePrimitives []PrimitiveClass
 	for _, cloneResource := range cloneResources {
@@ -1087,6 +1090,26 @@ func setPacemakerStonithClusterProperty(labels map[string]string, cps []ClusterP
 	}
 }
 
+// hanaCloneMetaAttrs returns the combined meta attributes from SAPHana and
+// SAPHanaController clone/master resources in precedence order (clone-level
+// attributes before primitive-level attributes).
+func hanaCloneMetaAttrs(cloneResources []Clone) []NVPair {
+	var metaAttrs []NVPair
+	for _, clone := range cloneResources {
+		for _, p := range clone.Primitives {
+			if p.ClassType == "SAPHana" || p.ClassType == "SAPHanaController" {
+				// For RHEL, the meta attributes exist within the <primitive> tag.
+				// For SLES, the meta attributes exist at the same level as the <primitive> tag.
+				// Append clone attributes before primitive attributes so primitive settings override clone settings.
+				metaAttrs = append(metaAttrs, clone.Attributes.NVPairs...)
+				metaAttrs = append(metaAttrs, p.MetaAttributes.NVPairs...)
+				break
+			}
+		}
+	}
+	return metaAttrs
+}
+
 func setPacemakerHANACloneAttrs(labels map[string]string, cloneResources []Clone) {
 	labels["saphanacontroller_ra_configured"] = "false"
 	labels["saphana_automated_register"] = ""
@@ -1109,7 +1132,6 @@ func setPacemakerHANACloneAttrs(labels map[string]string, cloneResources []Clone
 	}
 
 	var instanceAttrs []NVPair
-	var metaAttrs []NVPair
 	for _, clone := range cloneResources {
 		for _, p := range clone.Primitives {
 			if p.ClassType == "SAPHanaController" && p.Provider == "suse" && p.Class == "ocf" {
@@ -1117,11 +1139,6 @@ func setPacemakerHANACloneAttrs(labels map[string]string, cloneResources []Clone
 			}
 			if p.ClassType == "SAPHana" || p.ClassType == "SAPHanaController" {
 				instanceAttrs = p.InstanceAttributes.NVPairs
-				// For RHEL, the meta attributes exist within the <primitive> tag.
-				// For SLES, the meta attributes exist at the same level as the <primitive> tag.
-				// For simplicity, just combine all attributes into a single slice.
-				metaAttrs = append(metaAttrs, clone.Attributes.NVPairs...)
-				metaAttrs = append(metaAttrs, p.MetaAttributes.NVPairs...)
 				break
 			}
 		}
@@ -1133,7 +1150,7 @@ func setPacemakerHANACloneAttrs(labels map[string]string, cloneResources []Clone
 			labels[key] = nvPair.Value
 		}
 	}
-	for _, nvPair := range metaAttrs {
+	for _, nvPair := range hanaCloneMetaAttrs(cloneResources) {
 		if _, ok := metaAttributeKeys[nvPair.Name]; ok {
 			key := "saphana_" + strings.ReplaceAll(nvPair.Name, "-", "_")
 			labels[key] = nvPair.Value

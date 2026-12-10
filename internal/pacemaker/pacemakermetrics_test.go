@@ -3722,3 +3722,158 @@ func TestSetPacemakerAPIAccessUniverseDomain(t *testing.T) {
 		t.Errorf("setPacemakerAPIAccess() returned unexpected metric labels diff (-want +got):\n%s", diff)
 	}
 }
+
+func TestCollectPacemakerMigrationThresholdAndResourceStickiness(t *testing.T) {
+	collectionDefinition := &cdpb.CollectionDefinition{}
+	if err := protojson.Unmarshal(configuration.DefaultCollectionDefinition, collectionDefinition); err != nil {
+		t.Fatalf("Failed to load collection definition: %v", err)
+	}
+
+	buildCIB := func(resourcesXML, rscDefaultsXML string) string {
+		return fmt.Sprintf(`<cib>
+  <configuration>
+    <nodes>
+      <node id="1" uname="test-instance-name"/>
+    </nodes>
+    <resources>
+      <primitive class="stonith" id="STONITH-test-instance-name" type="fence_gce">
+        <instance_attributes id="stonith-attrs">
+          <nvpair id="port" name="port" value="test-instance-name"/>
+          <nvpair id="project" name="project" value="test-project"/>
+        </instance_attributes>
+      </primitive>
+      %s
+    </resources>
+    %s
+  </configuration>
+</cib>`, resourcesXML, rscDefaultsXML)
+	}
+
+	tests := []struct {
+		name                   string
+		cibXML                 string
+		wantMigrationThreshold string
+		wantHasMigration       bool
+		wantResourceStickiness string
+		wantHasStickiness      bool
+	}{
+		{
+			name: "AbsentFromRSCDefaultsAndHANA",
+			cibXML: buildCIB(`
+      <clone id="SAPHanaTopology_HDB_00-clone">
+        <meta_attributes id="topo-meta">
+          <nvpair id="topo-mt" name="migration-threshold" value="99"/>
+          <nvpair id="topo-rs" name="resource-stickiness" value="999"/>
+        </meta_attributes>
+        <primitive class="ocf" id="SAPHanaTopology_HDB_00" provider="suse" type="SAPHanaTopology"/>
+      </clone>
+      <clone id="SAPHana_HDB_00-clone">
+        <primitive class="ocf" id="SAPHana_HDB_00" provider="suse" type="SAPHana"/>
+      </clone>`, ""),
+			wantHasMigration:  false,
+			wantHasStickiness: false,
+		},
+		{
+			name: "SLESMasterMetaAttributesFallback",
+			cibXML: buildCIB(`
+      <master id="msl_SAPHana_HDB_00">
+        <meta_attributes id="msl-meta">
+          <nvpair id="msl-mt" name="migration-threshold" value="5000"/>
+          <nvpair id="msl-rs" name="resource-stickiness" value="1000"/>
+        </meta_attributes>
+        <primitive class="ocf" id="rsc_SAPHana_HDB_00" provider="suse" type="SAPHana"/>
+      </master>`, ""),
+			wantMigrationThreshold: "5000",
+			wantHasMigration:       true,
+			wantResourceStickiness: "1000",
+			wantHasStickiness:      true,
+		},
+		{
+			name: "SLESCloneMetaAttributesFallback",
+			cibXML: buildCIB(`
+      <clone id="mst_SAPHanaCon_HDB_00">
+        <meta_attributes id="mst-meta">
+          <nvpair id="mst-mt" name="migration-threshold" value="5000"/>
+          <nvpair id="mst-rs" name="resource-stickiness" value="1000"/>
+        </meta_attributes>
+        <primitive class="ocf" id="rsc_SAPHanaCon_HDB_00" provider="suse" type="SAPHanaController"/>
+      </clone>`, ""),
+			wantMigrationThreshold: "5000",
+			wantHasMigration:       true,
+			wantResourceStickiness: "1000",
+			wantHasStickiness:      true,
+		},
+		{
+			name: "RHELPrimitiveMetaAttributesFallback",
+			cibXML: buildCIB(`
+      <clone id="SAPHanaController_HDB_00-clone">
+        <primitive class="ocf" id="SAPHanaController_HDB_00" provider="heartbeat" type="SAPHanaController">
+          <meta_attributes id="prim-meta">
+            <nvpair id="prim-mt" name="migration-threshold" value="5000"/>
+            <nvpair id="prim-rs" name="resource-stickiness" value="1000"/>
+          </meta_attributes>
+        </primitive>
+      </clone>`, ""),
+			wantMigrationThreshold: "5000",
+			wantHasMigration:       true,
+			wantResourceStickiness: "1000",
+			wantHasStickiness:      true,
+		},
+		{
+			name: "HANAMetaAttributesOverrideRSCDefaults",
+			cibXML: buildCIB(`
+      <clone id="SAPHanaController_HDB_00-clone">
+        <meta_attributes id="clone-meta">
+          <nvpair id="clone-mt" name="migration-threshold" value="10"/>
+          <nvpair id="clone-rs" name="resource-stickiness" value="2000"/>
+        </meta_attributes>
+        <primitive class="ocf" id="SAPHanaController_HDB_00" provider="heartbeat" type="SAPHanaController">
+          <meta_attributes id="prim-meta">
+            <nvpair id="prim-mt" name="migration-threshold" value="3"/>
+          </meta_attributes>
+        </primitive>
+      </clone>`, `
+    <rsc_defaults>
+      <meta_attributes id="rsc_defaults-meta">
+        <nvpair id="rsc-mt" name="migration-threshold" value="5000"/>
+        <nvpair id="rsc-rs" name="resource-stickiness" value="1000"/>
+      </meta_attributes>
+    </rsc_defaults>`),
+			wantMigrationThreshold: "3",
+			wantHasMigration:       true,
+			wantResourceStickiness: "2000",
+			wantHasStickiness:      true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			p := Parameters{
+				Config: defaultConfiguration,
+				Execute: func(_ context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
+					if params.Executable == "rpm" {
+						return commandlineexecutor.Result{}
+					}
+					return commandlineexecutor.Result{StdOut: test.cibXML}
+				},
+				Exists:             defaultExists,
+				ConfigFileReader:   defaultFileReader,
+				DefaultTokenGetter: defaultToxenGetter,
+				WorkloadConfig:     collectionDefinition.GetWorkloadValidation(),
+				OSVendorID:         "sles",
+			}
+			val, got := CollectPacemakerMetrics(t.Context(), p)
+			if val != 1.0 {
+				t.Fatalf("CollectPacemakerMetrics() returned value %v, want 1.0", val)
+			}
+			gotMigration, hasMigration := got["migration_threshold"]
+			if hasMigration != test.wantHasMigration || gotMigration != test.wantMigrationThreshold {
+				t.Errorf("migration_threshold = (%q, %v), want (%q, %v)", gotMigration, hasMigration, test.wantMigrationThreshold, test.wantHasMigration)
+			}
+			gotStickiness, hasStickiness := got["resource_stickiness"]
+			if hasStickiness != test.wantHasStickiness || gotStickiness != test.wantResourceStickiness {
+				t.Errorf("resource_stickiness = (%q, %v), want (%q, %v)", gotStickiness, hasStickiness, test.wantResourceStickiness, test.wantHasStickiness)
+			}
+		})
+	}
+}
