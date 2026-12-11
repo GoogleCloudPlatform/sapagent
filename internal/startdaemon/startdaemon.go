@@ -24,9 +24,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"os/user"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -48,6 +46,7 @@ import (
 	"github.com/GoogleCloudPlatform/sapagent/internal/hostmetrics/cloudmetricreader"
 	"github.com/GoogleCloudPlatform/sapagent/internal/hostmetrics"
 	"github.com/GoogleCloudPlatform/sapagent/internal/instanceinfo"
+	"github.com/GoogleCloudPlatform/sapagent/internal/onetime"
 	"github.com/GoogleCloudPlatform/sapagent/internal/onetime/status"
 	"github.com/GoogleCloudPlatform/sapagent/internal/pacemaker"
 	"github.com/GoogleCloudPlatform/sapagent/internal/processmetrics"
@@ -172,7 +171,7 @@ func (d *Daemon) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subc
 }
 
 func (d *Daemon) createLogDir() {
-	// Setup demon logging with default config, till we read it from the config file.
+	// Setup daemon logging with default config, till we read it from the config file.
 	d.lp.CloudLogName = `google-cloud-sap-agent`
 	d.lp.LogFileName = `/var/log/google-cloud-sap-agent.log`
 	oteDir := `/var/log/google-cloud-sap-agent`
@@ -180,32 +179,20 @@ func (d *Daemon) createLogDir() {
 		d.lp.LogFileName = `C:\Program Files\Google\google-cloud-sap-agent\logs\google-cloud-sap-agent.log`
 		oteDir = `C:\Program Files\Google\google-cloud-sap-agent\logs`
 	}
-	// Create the directory for one time logs.
-	if err := os.MkdirAll(oteDir, 0770); err != nil {
-		log.Logger.Warnw("Failed to create log directory", "error", err)
-		return
-	}
-	// In case of upgrades when directory already exists, change the permissions of exiting directory to 0770.
-	if err := os.Chmod(oteDir, 0770); err != nil {
-		log.Logger.Warnw("Failed to change permissions of log directory", "error", err)
-		return
-	}
+	ensureOTELogDir(oteDir, d.lp.OSType)
+}
 
-	// Make the group sapsys own the log directory. This is done on a best effort basis.
-	// If any of the steps fail, we will just log the error and move on.
-	g, err := user.LookupGroup("sapsys")
-	if err != nil {
-		log.Logger.Warnw("Failed to lookup group sapsys", "error", err)
+func ensureOTELogDir(oteDir, osType string) {
+	if osType == "windows" {
+		if err := os.MkdirAll(oteDir, 0750); err != nil {
+			log.Logger.Warnw("Failed to create log directory", "error", err)
+		}
 		return
 	}
-	gid, err := strconv.Atoi(g.Gid)
-	if err != nil {
-		log.Logger.Warnw("Failed to convert sapsys group id to int", "error", err)
-		return
-	}
-	if err := os.Chown(oteDir, -1, gid); err != nil {
-		log.Logger.Warnw("Failed to change ownership of log directory", "error", err)
-		return
+	// Create or tighten the root-owned one-time log directory without following
+	// symlinks or blocking on FIFOs.
+	if err := onetime.EnsureOwnedDir(oteDir, 0750); err != nil {
+		log.Logger.Warnw("Failed to prepare log directory", "error", err)
 	}
 }
 

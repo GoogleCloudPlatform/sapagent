@@ -146,7 +146,7 @@ func (c *ConfigureBackint) SetFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.clientEndpoint, "client_endpoint", "", "Specify the endpoint of the Cloud Storage client.")
 	fs.StringVar(&c.folderPrefix, "folder_prefix", "", "Specify the folder prefix of the Cloud Storage bucket that the Google Cloud's Agent for SAP writes to and reads from.")
 	fs.StringVar(&c.recoveryFolderPrefix, "recovery_folder_prefix", "", "Specify the folder prefix of the Cloud Storage bucket that the Google Cloud's Agent for SAP writes to and reads from for RESTORE operations.")
-	fs.StringVar(&c.LogPath, "log-path", "", "The log path to write the log file (optional), default value is /var/log/google-cloud-sap-agent/configurebackint.log")
+	fs.StringVar(&c.LogPath, "log-path", "", "The log path to write the log file (optional), defaults to /var/log/google-cloud-sap-agent/configurebackint.log for root or ~/.local/state/google-cloud-sap-agent/configurebackint.log for non-root users")
 }
 
 // Execute implements the subcommand interface for configurebackint.
@@ -223,7 +223,11 @@ func (c *ConfigureBackint) run(ctx context.Context, f *flag.FlagSet) subcommands
 	}
 
 	if err := c.configureBackintHandler(ctx, f); err != nil {
-		fmt.Println("Backint configuration: FAILED, detailed logs are at /var/log/google-cloud-sap-agent/configurebackint.log")
+		if logFile := log.GetLogFile(); logFile != "" {
+			fmt.Printf("Backint configuration: FAILED, detailed logs are at %s\n", logFile)
+		} else {
+			fmt.Println("Backint configuration: FAILED, detailed logs were written to console")
+		}
 		log.CtxLogger(ctx).Errorw("ConfigureBackint failed", "fileName", c.fileName, "err", err)
 		usagemetrics.Error(usagemetrics.ConfigureBackintFailure)
 		return subcommands.ExitFailure
@@ -593,7 +597,11 @@ func (c *ConfigureBackint) configureBackintHandler(ctx context.Context, f *flag.
 		return err
 	}
 
-	fmt.Println("Backint configuration: SUCCESS, detailed logs are at /var/log/google-cloud-sap-agent/configurebackint.log")
+	if logFile := log.GetLogFile(); logFile != "" {
+		fmt.Printf("Backint configuration: SUCCESS, detailed logs are at %s\n", logFile)
+	} else {
+		fmt.Println("Backint configuration: SUCCESS, detailed logs were written to console")
+	}
 	log.CtxLogger(ctx).Info("ConfigureBackint succeeded")
 	usagemetrics.Action(usagemetrics.ConfigureBackintFinished)
 	return nil

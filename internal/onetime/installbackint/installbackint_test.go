@@ -650,6 +650,9 @@ func TestInstallBackintHandler(t *testing.T) {
 	}
 	for _, test := range tests {
 		test.b.oteLogger = onetime.CreateOTELogger(false)
+		if test.b.defaultOTELogDir == nil {
+			test.b.defaultOTELogDir = func(string) string { return "/var/log/google-cloud-sap-agent/" }
+		}
 		t.Run(test.name, func(t *testing.T) {
 			got := test.b.installBackintHandler(context.Background(), t.TempDir())
 			if !cmp.Equal(got, test.want, cmpopts.EquateErrors()) {

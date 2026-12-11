@@ -253,15 +253,20 @@ func (d *Diagnose) diagnosticsHandler(ctx context.Context, opts *options) (strin
 	d.oteLogger.LogUsageAction(usagemetrics.PerformanceDiagnostics)
 	errs := d.performDiagnosticsOps(ctx, opts)
 
-	oteLog := moveFiles{
-		oldPath: fmt.Sprintf("/var/log/google-cloud-sap-agent/%s.log", d.Name()),
-		newPath: path.Join(d.OutputFilePath, d.OutputFileName, fmt.Sprintf("%s.log", d.Name())),
+	oteLogPath := d.LogPath
+	if oteLogPath == "" {
+		if dir := onetime.DefaultOTELogDir("linux"); dir != "" {
+			oteLogPath = fmt.Sprintf("%s%s.log", dir, d.Name())
+		}
 	}
-	if d.LogPath != "" {
-		oteLog.oldPath = d.LogPath
-	}
-	if err := d.addToBundle(ctx, []moveFiles{oteLog}, opts.fs); err != nil {
-		errs = append(errs, fmt.Errorf("failure in adding performance diagnostics OTE to bundle, failed with error %v", err))
+	if oteLogPath != "" {
+		oteLog := moveFiles{
+			oldPath: oteLogPath,
+			newPath: path.Join(d.OutputFilePath, d.OutputFileName, fmt.Sprintf("%s.log", d.Name())),
+		}
+		if err := d.addToBundle(ctx, []moveFiles{oteLog}, opts.fs); err != nil {
+			errs = append(errs, fmt.Errorf("failure in adding performance diagnostics OTE to bundle, failed with error %v", err))
+		}
 	}
 
 	zipFile := fmt.Sprintf("%s/%s.zip", destFilesPath, d.OutputFileName)
@@ -430,20 +435,27 @@ func (d *Diagnose) runConfigureInstanceOTE(ctx context.Context, opts *options) s
 	if !d.runOpts.DaemonMode {
 		onetime.SetupOneTimeLogging(opts.lp, d.Name(), log.StringLevelToZapcore(d.LogLevel))
 	}
-	ciPath := moveFiles{
-		oldPath: "/var/log/google-cloud-sap-agent/performance-diagnostics-configure-instance.log",
-		newPath: path.Join(d.OutputFilePath, d.OutputFileName, "performance-diagnostics-configure-instance.log"),
+	ciLogPath := d.LogPath
+	if ciLogPath == "" {
+		if dir := onetime.DefaultOTELogDir("linux"); dir != "" {
+			ciLogPath = dir + "performance-diagnostics-configure-instance.log"
+		}
 	}
-	if d.LogPath != "" {
-		ciPath.oldPath = d.LogPath
+	var paths []moveFiles
+	if ciLogPath != "" {
+		paths = append(paths, moveFiles{
+			oldPath: ciLogPath,
+			newPath: path.Join(d.OutputFilePath, d.OutputFileName, "performance-diagnostics-configure-instance.log"),
+		})
 	}
-	paths := []moveFiles{ciPath}
 	if res != subcommands.ExitSuccess {
 		d.oteLogger.LogMessageToFileAndConsole(ctx, "Error while executing ConfigureInstance OTE")
 	}
-	if err := d.addToBundle(ctx, paths, opts.fs); err != nil {
-		d.oteLogger.LogErrorToFileAndConsole(ctx, "Error while adding ConfigureInstance OTE logs to bundle", err)
-		return subcommands.ExitFailure
+	if len(paths) > 0 {
+		if err := d.addToBundle(ctx, paths, opts.fs); err != nil {
+			d.oteLogger.LogErrorToFileAndConsole(ctx, "Error while adding ConfigureInstance OTE logs to bundle", err)
+			return subcommands.ExitFailure
+		}
 	}
 	return res
 }
@@ -869,18 +881,20 @@ func (d *Diagnose) runBackint(ctx context.Context, opts *options) error {
 		d.oteLogger.LogMessageToFileAndConsole(ctx, "Error while executing backint")
 	}
 
-	backintPath := moveFiles{
-		oldPath: "/var/log/google-cloud-sap-agent/performance-diagnostics-backint.log",
-		newPath: path.Join(d.OutputFilePath, d.OutputFileName, "backup/performance-diagnostics-backint.log"),
+	backintLogPath := d.LogPath
+	if backintLogPath == "" {
+		if dir := onetime.DefaultOTELogDir("linux"); dir != "" {
+			backintLogPath = dir + "performance-diagnostics-backint.log"
+		}
 	}
-
-	if d.LogPath != "" {
-		backintPath.oldPath = d.LogPath
-	}
-	paths := []moveFiles{backintPath}
-
-	if err := d.addToBundle(ctx, paths, opts.fs); err != nil {
-		return err
+	if backintLogPath != "" {
+		paths := []moveFiles{{
+			oldPath: backintLogPath,
+			newPath: path.Join(d.OutputFilePath, d.OutputFileName, "backup/performance-diagnostics-backint.log"),
+		}}
+		if err := d.addToBundle(ctx, paths, opts.fs); err != nil {
+			return err
+		}
 	}
 
 	if res != subcommands.ExitSuccess {

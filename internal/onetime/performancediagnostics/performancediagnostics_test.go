@@ -1686,6 +1686,7 @@ func TestRunConfigureInstanceOTE(t *testing.T) {
 	tests := []struct {
 		name       string
 		opts       *options
+		logPath    string
 		wantStatus subcommands.ExitStatus
 	}{
 		{
@@ -1704,7 +1705,8 @@ func TestRunConfigureInstanceOTE(t *testing.T) {
 			wantStatus: subcommands.ExitUsageError,
 		},
 		{
-			name: "ErrorWhileAddingLogsToBundle",
+			name:    "ErrorWhileAddingLogsToBundle",
+			logPath: "/tmp/performance-diagnostics-configure-instance.log",
 			opts: &options{
 				exec: fakeExecForSuccess,
 				fs: &fake.FileSystem{
@@ -1722,7 +1724,7 @@ func TestRunConfigureInstanceOTE(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			d := &Diagnose{HyperThreading: "default", oteLogger: defaultOteLogger, runOpts: defaultRunOpts}
+			d := &Diagnose{HyperThreading: "default", LogPath: test.logPath, oteLogger: defaultOteLogger, runOpts: defaultRunOpts}
 			if got := d.runConfigureInstanceOTE(context.Background(), test.opts); got != test.wantStatus {
 				t.Errorf("Execute(%v) returned status: %v, want status: %v", test.opts, got, test.wantStatus)
 			}

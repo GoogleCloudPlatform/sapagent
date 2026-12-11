@@ -4622,3 +4622,117 @@ func TestZipSource_ExclusiveAndMode0600(t *testing.T) {
 		t.Errorf("zip archive %q contains no entries, want sample.txt", targetZip)
 	}
 }
+
+func TestSIDAdmOTELogFiles(t *testing.T) {
+	ctx := context.Background()
+	sb := &SupportBundle{
+		oteLogger: defaultOTELogger,
+		lookupUser: func(username string) (*user.User, error) {
+			if username == "dehadm" {
+				return &user.User{Username: username, HomeDir: "/home/dehadm"}, nil
+			}
+			return nil, user.UnknownUserError(username)
+		},
+	}
+
+	wantDir := "/home/dehadm/.local/state/google-cloud-sap-agent"
+	execOK := func(_ context.Context, p commandlineexecutor.Params) commandlineexecutor.Result {
+		if p.Executable == "getent" {
+			if len(p.Args) == 2 && p.Args[0] == "passwd" && p.Args[1] == "qasadm" {
+				return commandlineexecutor.Result{
+					ExitCode: 0,
+					StdOut:   "qasadm:x:1002:1002:SAP System Administrator:/home/qasadm:/bin/csh\n",
+				}
+			}
+			return commandlineexecutor.Result{ExitCode: 2}
+		}
+		if p.Executable == "find" && p.User == "qasadm" {
+			qasDir := "/home/qasadm/.local/state/google-cloud-sap-agent"
+			return commandlineexecutor.Result{
+				ExitCode: 0,
+				StdOut:   qasDir + "/backint.log\n",
+			}
+		}
+		if p.User != "dehadm" || p.Executable != "find" {
+			t.Errorf("unexpected params: %+v", p)
+		}
+		wantArgs := []string{"-P", wantDir, "-maxdepth", "1", "-type", "f", "-name", "*.log*"}
+		if diff := cmp.Diff(wantArgs, p.Args); diff != "" {
+			t.Errorf("find Args diff (-want +got):\n%s", diff)
+		}
+		return commandlineexecutor.Result{
+			ExitCode: 0,
+			StdOut: strings.Join([]string{
+				wantDir + "/backint.log",
+				wantDir + "/backint.log.1",
+				wantDir + "/nested/escaped.log",
+				"/etc/shadow",
+				wantDir + "/../evil.log",
+			}, "\n") + "\n",
+		}
+	}
+
+	got := sb.sidAdmOTELogFiles(ctx, "DEH", execOK)
+	want := []string{
+		wantDir + "/backint.log",
+		wantDir + "/backint.log.1",
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("sidAdmOTELogFiles(%q) diff (-want +got):\n%s", "DEH", diff)
+	}
+
+	// Verify getent passwd fallback when os/user lookup fails (e.g. LDAP/SSSD under nocgo).
+	gotGetent := sb.sidAdmOTELogFiles(ctx, "QAS", execOK)
+	wantGetent := []string{"/home/qasadm/.local/state/google-cloud-sap-agent/backint.log"}
+	if diff := cmp.Diff(wantGetent, gotGetent); diff != "" {
+		t.Errorf("sidAdmOTELogFiles(%q) via getent diff (-want +got):\n%s", "QAS", diff)
+	}
+
+	execMissing := func(_ context.Context, _ commandlineexecutor.Params) commandlineexecutor.Result {
+		return commandlineexecutor.Result{
+			ExitCode: 1,
+			StdErr:   "find: '/home/dehadm/.local/state/google-cloud-sap-agent': No such file or directory",
+		}
+	}
+	if gotMissing := sb.sidAdmOTELogFiles(ctx, "DEH", execMissing); len(gotMissing) != 0 {
+		t.Errorf("sidAdmOTELogFiles(%q) missing dir = %v, want empty", "DEH", gotMissing)
+	}
+
+	if gotUnknown := sb.sidAdmOTELogFiles(ctx, "XYZ", execOK); len(gotUnknown) != 0 {
+		t.Errorf("sidAdmOTELogFiles(%q) = %v, want empty", "XYZ", gotUnknown)
+	}
+
+	// Verify file-count cap bounds collection from <sid>adm's directory.
+	execMany := func(_ context.Context, _ commandlineexecutor.Params) commandlineexecutor.Result {
+		var lines []string
+		for i := 0; i < maxSIDAdmOTELogFiles+10; i++ {
+			lines = append(lines, fmt.Sprintf("%s/cmd-%03d.log", wantDir, i))
+		}
+		return commandlineexecutor.Result{ExitCode: 0, StdOut: strings.Join(lines, "\n") + "\n"}
+	}
+	if gotMany := sb.sidAdmOTELogFiles(ctx, "DEH", execMany); len(gotMany) != maxSIDAdmOTELogFiles {
+		t.Errorf("len(sidAdmOTELogFiles(many)) = %d, want %d", len(gotMany), maxSIDAdmOTELogFiles)
+	}
+
+	// Verify copyOTELogAsSIDAdm uses tail with the 25 MiB cap as <sid>adm.
+	tmpDir := t.TempDir()
+	dst := path.Join(tmpDir, "backint.log")
+	src := wantDir + "/backint.log"
+	execTail := func(_ context.Context, p commandlineexecutor.Params) commandlineexecutor.Result {
+		if p.User != "dehadm" || p.Executable != "tail" {
+			t.Errorf("unexpected tail params: %+v", p)
+		}
+		wantArgs := []string{"-c", maxSIDAdmOTELogBytes, "--", src}
+		if diff := cmp.Diff(wantArgs, p.Args); diff != "" {
+			t.Errorf("tail Args diff (-want +got):\n%s", diff)
+		}
+		return commandlineexecutor.Result{ExitCode: 0, StdOut: "recent log line\n"}
+	}
+	if err := copyOTELogAsSIDAdm(ctx, src, dst, "DEH", execTail, filesystem.Helper{}); err != nil {
+		t.Fatalf("copyOTELogAsSIDAdm unexpected error: %v", err)
+	}
+	gotBytes, err := os.ReadFile(dst)
+	if err != nil || string(gotBytes) != "recent log line\n" {
+		t.Errorf("copied OTE log = (%q, %v), want (%q, nil)", string(gotBytes), err, "recent log line\n")
+	}
+}

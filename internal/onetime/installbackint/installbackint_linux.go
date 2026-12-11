@@ -104,10 +104,11 @@ type InstallBackint struct {
 	rename    renameFunc
 	glob      globFunc
 	readFile  readFileFunc
-	chmod     chmodFunc
-	chown     chownFunc
-	exec      commandlineexecutor.Execute
-	oteLogger *onetime.OTELogger
+	chmod            chmodFunc
+	chown            chownFunc
+	defaultOTELogDir func(string) string
+	exec             commandlineexecutor.Execute
+	oteLogger        *onetime.OTELogger
 }
 
 // Name implements the subcommand interface for installbackint.
@@ -127,7 +128,7 @@ func (*InstallBackint) Usage() string {
 // SetFlags implements the subcommand interface for installbackint.
 func (b *InstallBackint) SetFlags(fs *flag.FlagSet) {
 	fs.StringVar(&b.SID, "sid", "", "SAP System Identification, defaults to $SAPSYSTEMNAME")
-	fs.StringVar(&b.logPath, "log-path", "", "The log path to write the log file (optional), default value is /var/log/google-cloud-sap-agent/installbackint.log")
+	fs.StringVar(&b.logPath, "log-path", "", "The log path to write the log file (optional), defaults to /var/log/google-cloud-sap-agent/installbackint.log for root or ~/.local/state/google-cloud-sap-agent/installbackint.log for non-root users")
 	fs.BoolVar(&b.help, "h", false, "Displays help")
 	fs.StringVar(&b.logLevel, "loglevel", "info", "Sets the logging level")
 }
@@ -283,22 +284,34 @@ func (b *InstallBackint) installBackintHandler(ctx context.Context, baseInstallD
 	backintSymlink := baseInstallDir + "/hdbbackint"
 	parameterSymlink := baseInstallDir + "/hdbconfig/parameters.json"
 	logSymlink := backintInstallDir + "/logs"
-	logPath := "/var/log/google-cloud-sap-agent/"
-	log.CtxLogger(ctx).Infow("Creating Backint symlinks", "backintSymlink", backintSymlink, "parameterSymlink", parameterSymlink, "logSymlink", logSymlink)
+	defaultLogDir := b.defaultOTELogDir
+	if defaultLogDir == nil {
+		defaultLogDir = onetime.DefaultOTELogDir
+	}
+	logPath := defaultLogDir("linux")
+	log.CtxLogger(ctx).Infow("Creating Backint symlinks", "backintSymlink", backintSymlink, "parameterSymlink", parameterSymlink, "logSymlink", logSymlink, "logPath", logPath)
 	os.Remove(backintSymlink)
 	os.Remove(parameterSymlink)
-	os.Remove(logSymlink)
 	if err := b.createAndChownSymlink(ctx, backintPath, backintSymlink, int(stat.Uid), int(stat.Gid)); err != nil {
 		return err
 	}
 	if err := b.createAndChownSymlink(ctx, parameterPath, parameterSymlink, int(stat.Uid), int(stat.Gid)); err != nil {
 		return err
 	}
-	if err := b.createAndChownSymlink(ctx, logPath, logSymlink, int(stat.Uid), int(stat.Gid)); err != nil {
-		return err
+	if logPath != "" {
+		os.Remove(logSymlink)
+		if err := b.createAndChownSymlink(ctx, logPath, logSymlink, int(stat.Uid), int(stat.Gid)); err != nil {
+			return err
+		}
+	} else {
+		log.CtxLogger(ctx).Warnw("Skipping Backint logs symlink because default OTE log directory could not be resolved", "logSymlink", logSymlink)
 	}
 
-	b.oteLogger.LogMessageToFileAndConsole(ctx, "Backint installation: SUCCESS, detailed logs are at /var/log/google-cloud-sap-agent/installbackint.log\n\nNote: The default parameter values are optimized for performance for most systems.\nFor more information: https://cloud.google.com/solutions/sap/docs/agent-for-sap/latest/configure-backint-backup-recovery")
+	logMsg := "Backint installation: SUCCESS, detailed logs were written to console"
+	if logFile := log.GetLogFile(); logFile != "" {
+		logMsg = fmt.Sprintf("Backint installation: SUCCESS, detailed logs are at %s", logFile)
+	}
+	b.oteLogger.LogMessageToFileAndConsole(ctx, logMsg+"\n\nNote: The default parameter values are optimized for performance for most systems.\nFor more information: https://cloud.google.com/solutions/sap/docs/agent-for-sap/latest/configure-backint-backup-recovery")
 	b.oteLogger.LogUsageAction(usagemetrics.InstallBackintFinished)
 	return nil
 }

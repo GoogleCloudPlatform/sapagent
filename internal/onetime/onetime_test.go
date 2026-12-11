@@ -18,7 +18,11 @@ package onetime
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/user"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"flag"
@@ -149,38 +153,88 @@ func TestInit(t *testing.T) {
 }
 
 func TestSetupOneTimeLogging(t *testing.T) {
+	t.Cleanup(log.SetupLoggingForTest)
+	origGeteuid := geteuid
+	origLookupUserID := lookupUserID
+	origGetentPasswd := getentPasswd
+	origEnsureOwnedDir := ensureOwnedDirFn
+	origSetupLoggingNoFollow := setupLoggingNoFollowFn
+	defer func() {
+		geteuid = origGeteuid
+		lookupUserID = origLookupUserID
+		getentPasswd = origGetentPasswd
+		ensureOwnedDirFn = origEnsureOwnedDir
+		setupLoggingNoFollowFn = origSetupLoggingNoFollow
+	}()
+
+	fakeHome := t.TempDir()
+	lookupUserID = func(uid string) (*user.User, error) {
+		if uid == "1001" {
+			return &user.User{Uid: uid, HomeDir: fakeHome}, nil
+		}
+		return nil, fmt.Errorf("unknown uid %s", uid)
+	}
+	getentPasswd = func(_ context.Context, key string) (string, error) {
+		return "", fmt.Errorf("unknown key %s", key)
+	}
+
 	tests := []struct {
 		name             string
+		euid             int
 		os               string
 		logFileOverride  string
 		subCommandName   string
+		stubRootPerms    bool
+		wantDirMode      os.FileMode
 		want             string
 		wantCloudLogName string
 	}{
 		{
 			name:             "Windows",
+			euid:             0,
 			os:               "windows",
 			subCommandName:   "logusage",
 			want:             `C:\Program Files\Google\google-cloud-sap-agent\logs\logusage.log`,
 			wantCloudLogName: "google-cloud-sap-agent-logusage",
 		},
 		{
-			name:             "Linux",
+			name:             "LinuxRoot",
+			euid:             0,
 			os:               "linux",
 			subCommandName:   "snapshot",
+			stubRootPerms:    true,
+			wantDirMode:      0750,
 			want:             `/var/log/google-cloud-sap-agent/snapshot.log`,
 			wantCloudLogName: "google-cloud-sap-agent-snapshot",
 		},
 		{
+			name:             "LinuxNonRootUsesHomeStateDir",
+			euid:             1001,
+			os:               "linux",
+			subCommandName:   "backint",
+			wantDirMode:      0700,
+			want:             strings.TrimRight(fakeHome, "/") + "/.local/state/google-cloud-sap-agent/backint.log",
+			wantCloudLogName: "google-cloud-sap-agent-backint",
+		},
+		{
+			name:             "LinuxNonRootUnknownUIDFallsBackToConsole",
+			euid:             2002,
+			os:               "linux",
+			subCommandName:   "backint",
+			want:             "",
+			wantCloudLogName: "google-cloud-sap-agent-backint",
+		},
+		{
 			name:             "LinuxWithLogFileOverride",
+			euid:             0,
 			os:               "linux",
 			subCommandName:   "snapshot",
-			logFileOverride:  "/tmp/snapshot.log",
-			want:             "/tmp/snapshot.log",
+			logFileOverride:  filepath.Join(t.TempDir(), "snapshot.log"),
 			wantCloudLogName: "google-cloud-sap-agent-snapshot",
 		},
 		{
 			name:             "WindowsWithLogFileOverride",
+			euid:             0,
 			os:               "windows",
 			subCommandName:   "logusage",
 			logFileOverride:  "/tmp/logusage.log",
@@ -190,6 +244,28 @@ func TestSetupOneTimeLogging(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			geteuid = func() int { return test.euid }
+			var gotDirMode os.FileMode
+			if test.stubRootPerms {
+				ensureOwnedDirFn = func(dir string, mode os.FileMode) error {
+					gotDirMode = mode
+					return nil
+				}
+				setupLoggingNoFollowFn = func(p log.Parameters) log.Parameters {
+					log.SetupLogging(p)
+					return p
+				}
+			} else {
+				ensureOwnedDirFn = func(dir string, mode os.FileMode) error {
+					gotDirMode = mode
+					return origEnsureOwnedDir(dir, mode)
+				}
+				setupLoggingNoFollowFn = origSetupLoggingNoFollow
+			}
+			want := test.want
+			if want == "" && test.logFileOverride != "" {
+				want = test.logFileOverride
+			}
 			lp := log.Parameters{
 				LogToCloud:  false,
 				OSType:      test.os,
@@ -200,10 +276,13 @@ func TestSetupOneTimeLogging(t *testing.T) {
 			if gotparams.CloudLogName != test.wantCloudLogName {
 				t.Errorf("SetupOneTimeLogging(%s,%s) cloudlogname is incorrect, got: %s, want: %s", test.os, test.subCommandName, gotparams.CloudLogName, test.wantCloudLogName)
 			}
+			if test.wantDirMode != 0 && gotDirMode != test.wantDirMode {
+				t.Errorf("SetupOneTimeLogging(%s,%s) dirMode = %04o, want %04o", test.os, test.subCommandName, gotDirMode, test.wantDirMode)
+			}
 
 			got := log.GetLogFile()
-			if got != test.want {
-				t.Errorf("SetupOneTimeLogging(%s,%s)=%s, want: %s", test.os, test.subCommandName, got, test.want)
+			if got != want {
+				t.Errorf("SetupOneTimeLogging(%s,%s)=%s, want: %s", test.os, test.subCommandName, got, want)
 			}
 		})
 	}
@@ -221,29 +300,93 @@ func TestHelpCommand(t *testing.T) {
 }
 
 func TestLogFilesPath(t *testing.T) {
+	origGeteuid := geteuid
+	origLookupUserID := lookupUserID
+	origGetentPasswd := getentPasswd
+	defer func() {
+		geteuid = origGeteuid
+		lookupUserID = origLookupUserID
+		getentPasswd = origGetentPasswd
+	}()
+
+	fakeHome := t.TempDir()
+	lookupUserID = func(uid string) (*user.User, error) {
+		return &user.User{Uid: uid, HomeDir: fakeHome}, nil
+	}
+	getentPasswd = func(_ context.Context, key string) (string, error) {
+		return "", fmt.Errorf("unknown key %s", key)
+	}
+
+	// Verify DefaultOTELogDir is pure and does not create directories on disk.
+	geteuid = func() int { return 1001 }
+	gotDir := DefaultOTELogDir("linux")
+	if _, err := os.Stat(gotDir); !os.IsNotExist(err) {
+		t.Errorf("DefaultOTELogDir() created %q as a side effect, want pure path lookup", gotDir)
+	}
+
+	// Verify getent passwd fallback resolves NSS/LDAP accounts when os/user fails.
+	lookupUserID = func(uid string) (*user.User, error) {
+		return nil, fmt.Errorf("unknown uid %s", uid)
+	}
+	getentPasswd = func(_ context.Context, key string) (string, error) {
+		if key == "1001" {
+			return "qasadm:x:1001:1001:SAP System Administrator:/home/qasadm:/bin/csh\n", nil
+		}
+		return "", fmt.Errorf("unknown key %s", key)
+	}
+	if got := DefaultOTELogDir("linux"); got != "/home/qasadm/.local/state/google-cloud-sap-agent/" {
+		t.Errorf("DefaultOTELogDir(getent fallback) = %q, want %q", got, "/home/qasadm/.local/state/google-cloud-sap-agent/")
+	}
+	getentPasswd = func(_ context.Context, key string) (string, error) {
+		return "", fmt.Errorf("unknown key %s", key)
+	}
+
+	// Reject "/" and relative home directories cleanly.
+	for _, badHome := range []string{"/", "///", "/a/..", "relative/home", "."} {
+		lookupUserID = func(uid string) (*user.User, error) {
+			return &user.User{Uid: uid, HomeDir: badHome}, nil
+		}
+		if got := DefaultOTELogDir("linux"); got != "" {
+			t.Errorf("DefaultOTELogDir(HomeDir=%q) = %q, want empty", badHome, got)
+		}
+	}
+	lookupUserID = func(uid string) (*user.User, error) {
+		return &user.User{Uid: uid, HomeDir: fakeHome}, nil
+	}
+
 	tests := []struct {
 		name  string
+		euid  int
 		s     string
 		iiote *InternallyInvokedOTE
 		want  string
 	}{
 		{
-			name: "IIOTEParamsNil",
+			name: "IIOTEParamsNilRoot",
+			euid: 0,
 			s:    "snapshot",
 			want: `/var/log/google-cloud-sap-agent/snapshot.log`,
 		},
 		{
-			name: "IIOTEParamsNotNil",
+			name: "IIOTEParamsNotNilRoot",
+			euid: 0,
 			s:    "snapshot",
 			iiote: &InternallyInvokedOTE{
 				InvokedBy: "changedisktype",
 			},
 			want: `/var/log/google-cloud-sap-agent/changedisktype.log`,
 		},
+		{
+			name: "IIOTEParamsNilNonRoot",
+			euid: 1001,
+			s:    "backint",
+			want: strings.TrimRight(fakeHome, "/") + "/.local/state/google-cloud-sap-agent/backint.log",
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			geteuid = func() int { return test.euid }
 			got := LogFilePath(test.s, test.iiote)
 			if got != test.want {
 				t.Errorf("LogFilesPath(%v, %v)=%s, want: %s", test.s, test.iiote, got, test.want)

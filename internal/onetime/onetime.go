@@ -22,6 +22,13 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"os/user"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
 
 	"flag"
 	"google.golang.org/api/compute/v1"
@@ -86,10 +93,9 @@ type (
 // If name is empty, file logging and usage metrics will not occur.
 // Returns the parsed args, and a bool indicating if initialization completed.
 func Init(ctx context.Context, opt InitOptions, args ...any) (log.Parameters, *iipb.CloudProperties, subcommands.ExitStatus, bool) {
-	// If the user provided a log path, check that it
-	// is not a path to directory to prevent
-	// unintentional directory access issues for the user.
-	if _, err := os.ReadDir(opt.LogPath); opt.LogPath != "" && err == nil {
+	// If the user provided a log path, check that it is not a path to a directory
+	// without opening it (avoiding blocking on FIFOs or following symlinks).
+	if fi, err := os.Lstat(opt.LogPath); opt.LogPath != "" && err == nil && fi.IsDir() {
 		log.CtxLogger(ctx).Errorf("Invalid log-path provided: %s is a directory. Please provide a path to a file", opt.LogPath)
 		return log.Parameters{}, nil, subcommands.ExitUsageError, false
 	}
@@ -153,24 +159,104 @@ func ConfigureUsageMetricsForOTE(cp *iipb.CloudProperties, name, version string)
 	}, cp)
 }
 
+const getentLookupTimeout = 5 * time.Second
+
+var (
+	geteuid                = os.Geteuid
+	lookupUserID           = user.LookupId
+	getentPasswd           = defaultGetentPasswd
+	ensureOwnedDirFn       = ensureOwnedDir
+	setupLoggingNoFollowFn = log.SetupLoggingNoFollow
+)
+
+func defaultGetentPasswd(ctx context.Context, key string) (string, error) {
+	out, err := exec.CommandContext(ctx, "getent", "passwd", key).Output()
+	return string(out), err
+}
+
+func lookupHomeDirByUID(uidStr string) string {
+	if u, err := lookupUserID(uidStr); err == nil && u != nil && u.HomeDir != "" {
+		return u.HomeDir
+	}
+	// Under nocgo builds, os/user only parses /etc/passwd; fall back to
+	// `getent passwd` so LDAP/SSSD/NSS accounts resolve.
+	ctx, cancel := context.WithTimeout(context.Background(), getentLookupTimeout)
+	defer cancel()
+	out, err := getentPasswd(ctx, uidStr)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Split(strings.TrimSpace(line), ":")
+		if len(fields) >= 6 && fields[2] == uidStr && fields[5] != "" {
+			return fields[5]
+		}
+	}
+	return ""
+}
+
+// EnsureOwnedDir safely creates or validates a log directory on Unix without
+// following symlinks or blocking on FIFOs, verifying ownership and enforcing
+// mode on the opened directory descriptor. On Windows it is a no-op.
+func EnsureOwnedDir(dir string, mode os.FileMode) error {
+	return ensureOwnedDir(dir, mode)
+}
+
+// DefaultOTELogDir returns the default directory (with trailing separator) for
+// one-time execution log files. On Linux, root uses /var/log/google-cloud-sap-agent/
+// while non-root users write to a user-owned directory resolved from the user
+// database for the effective UID (avoiding stale or inherited $HOME).
+// Returns "" if the non-root user's home directory cannot be determined.
+func DefaultOTELogDir(osType string) string {
+	if osType == "windows" {
+		return `C:\Program Files\Google\google-cloud-sap-agent\logs\`
+	}
+	uid := geteuid()
+	if uid == 0 {
+		return `/var/log/google-cloud-sap-agent/`
+	}
+	homeDir := lookupHomeDirByUID(strconv.Itoa(uid))
+	if homeDir == "" {
+		return ""
+	}
+	var cleanHome string
+	if strings.HasPrefix(homeDir, "/") {
+		cleanHome = path.Clean(homeDir)
+		if cleanHome == "/" {
+			return ""
+		}
+	} else if filepath.IsAbs(homeDir) {
+		cleanHome = strings.TrimRight(homeDir, "/")
+	} else {
+		return ""
+	}
+	return cleanHome + "/.local/state/google-cloud-sap-agent/"
+}
+
 // SetupOneTimeLogging creates logging config for the agent's one time execution.
 func SetupOneTimeLogging(params log.Parameters, subcommandName string, level zapcore.Level) log.Parameters {
 	// If the user did not override the log file name, use the default log file name.
 	if params.LogFileName == "" {
-		oteDir := `/var/log/google-cloud-sap-agent/`
-		if params.OSType == "windows" {
-			oteDir = `C:\Program Files\Google\google-cloud-sap-agent\logs\`
+		oteDir := DefaultOTELogDir(params.OSType)
+		if oteDir != "" {
+			if params.OSType != "windows" {
+				dirMode := os.FileMode(0700)
+				if geteuid() == 0 {
+					dirMode = 0750
+				}
+				if err := ensureOwnedDirFn(oteDir, dirMode); err != nil {
+					fmt.Fprintf(os.Stderr, "Refusing to write log file to insecure directory %s: %v\n", oteDir, err)
+				} else {
+					params.LogFileName = oteDir + subcommandName + ".log"
+				}
+			} else {
+				params.LogFileName = oteDir + subcommandName + ".log"
+			}
 		}
-		params.LogFileName = oteDir + subcommandName + ".log"
 	}
 	params.Level = level
 	params.CloudLogName = "google-cloud-sap-agent-" + subcommandName
-	log.SetupLogging(params)
-	// Make all of the OTE log files read + write for user and group.
-	// The directory is owned by sapsys group and in general, sidadm users
-	// are members of sapsys group.
-	os.Chmod(params.LogFileName, 0660)
-	return params
+	return setupLoggingNoFollowFn(params)
 }
 
 // NewComputeService creates the compute service.
@@ -205,10 +291,14 @@ func PrintAgentVersion() subcommands.ExitStatus {
 
 // LogFilePath returns the log file path for the OTE invoked depending if it is invoked internally or via command line.
 func LogFilePath(name string, iiote *InternallyInvokedOTE) string {
-	if iiote == nil {
-		return fmt.Sprintf("/var/log/google-cloud-sap-agent/%s.log", name)
+	dir := DefaultOTELogDir("linux")
+	if dir == "" {
+		return ""
 	}
-	return fmt.Sprintf("/var/log/google-cloud-sap-agent/%s.log", iiote.InvokedBy)
+	if iiote == nil {
+		return fmt.Sprintf("%s%s.log", dir, name)
+	}
+	return fmt.Sprintf("%s%s.log", dir, iiote.InvokedBy)
 }
 
 // CreateRunOptions centralizes the RunOptions logic for OTE vs Daemon mode

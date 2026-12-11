@@ -110,6 +110,8 @@ type SupportBundle struct {
 	createQueryClient      createQueryClient
 	createMetricClient     createMetricClient
 	geteuid                func() int
+	defaultOTELogDir       func(string) string
+	lookupUser             func(string) (*user.User, error)
 	oteLogger              *onetime.OTELogger
 }
 
@@ -265,6 +267,8 @@ const (
 	computeMetricPrefix      = "compute.googleapis.com"
 	recentLogsCount          = 3
 	maxBackintParamFileBytes = "10485760"
+	maxSIDAdmOTELogBytes     = "26214400" // 25 MiB, matching rotated OTE log max size
+	maxSIDAdmOTELogFiles     = 50
 	backintReadTimeoutSec    = 10
 )
 
@@ -599,15 +603,27 @@ func (s *SupportBundle) supportBundleHandler(ctx context.Context, destFilePathPr
 		reqFilePaths = append(reqFilePaths, s.collectMessagesLogs(ctx, linuxLogFilesPath, fs)...)
 	}
 	reqFilePaths = append(reqFilePaths, s.agentLogFiles(ctx, linuxLogFilesPath, fs)...)
-	reqFilePaths = append(reqFilePaths, s.agentOTELogFiles(ctx, agentOnetimeFilesPath, fs)...)
-	// If the invoking OTE command used a custom -log-path outside the default /var/log/google-cloud-sap-agent/
+	defaultLogDir := s.defaultOTELogDir
+	if defaultLogDir == nil {
+		defaultLogDir = onetime.DefaultOTELogDir
+	}
+	oteLogDir := defaultLogDir("linux")
+	if oteLogDir == "" {
+		oteLogDir = agentOnetimeFilesPath
+	}
+	reqFilePaths = append(reqFilePaths, s.agentOTELogFiles(ctx, oteLogDir, fs)...)
+	// If the invoking OTE command used a custom -log-path outside the default OTE log
 	// directory, explicitly include that log file in the support bundle.
-	if s.IIOTEParams != nil && s.IIOTEParams.Lp.LogFileName != "" && !strings.HasPrefix(s.IIOTEParams.Lp.LogFileName, agentOnetimeFilesPath) && !slices.Contains(reqFilePaths, s.IIOTEParams.Lp.LogFileName) {
+	if s.IIOTEParams != nil && s.IIOTEParams.Lp.LogFileName != "" && !strings.HasPrefix(s.IIOTEParams.Lp.LogFileName, oteLogDir) && !slices.Contains(reqFilePaths, s.IIOTEParams.Lp.LogFileName) {
 		reqFilePaths = append(reqFilePaths, s.IIOTEParams.Lp.LogFileName)
+	}
+	var sidAdmOTELogs []string
+	if s.isRoot() && sidRegex.MatchString(s.Sid) {
+		sidAdmOTELogs = s.sidAdmOTELogFiles(ctx, s.Sid, exec)
 	}
 	reqFilePaths = append(reqFilePaths, s.pacemakerLogFiles(ctx, linuxLogFilesPath, fs)...)
 
-	copyBundleFile := func(filePath string, asSIDAdm bool) {
+	copyBundleFile := func(filePath string, copier func(src, dst string) error) {
 		s.oteLogger.LogMessageToFileAndConsole(ctx, fmt.Sprintf("Copying file %s ...", filePath))
 		destPath, err := confinedSubpath(destFilesPath, filePath)
 		if err != nil {
@@ -616,12 +632,7 @@ func (s *SupportBundle) supportBundleHandler(ctx context.Context, destFilePathPr
 			failureMsgs = append(failureMsgs, errMessage)
 			return
 		}
-		if asSIDAdm && s.isRoot() {
-			err = copyFileAsSIDAdm(ctx, filePath, destPath, s.Sid, exec, fs)
-		} else {
-			err = copyFile(filePath, destPath, fs)
-		}
-		if err != nil {
+		if err := copier(filePath, destPath); err != nil {
 			errMessage := "Error while copying file: " + filePath
 			s.oteLogger.LogErrorToFileAndConsole(ctx, errMessage, err)
 			failureMsgs = append(failureMsgs, errMessage)
@@ -644,11 +655,29 @@ func (s *SupportBundle) supportBundleHandler(ctx context.Context, destFilePathPr
 		s.oteLogger.LogErrorToFileAndConsole(ctx, errMessage, err)
 		failureMsgs = append(failureMsgs, errMessage)
 	}
+	copyDirect := func(src, dst string) error {
+		return copyFile(src, dst, fs)
+	}
+	copyBackint := func(src, dst string) error {
+		if s.isRoot() {
+			return copyFileAsSIDAdm(ctx, src, dst, s.Sid, exec, fs)
+		}
+		return copyFile(src, dst, fs)
+	}
+	copySIDAdmLog := func(src, dst string) error {
+		if s.isRoot() {
+			return copyOTELogAsSIDAdm(ctx, src, dst, s.Sid, exec, fs)
+		}
+		return copyFile(src, dst, fs)
+	}
 	for _, filePath := range reqFilePaths {
-		copyBundleFile(filePath, false)
+		copyBundleFile(filePath, copyDirect)
 	}
 	for _, filePath := range backintParamFiles {
-		copyBundleFile(filePath, true)
+		copyBundleFile(filePath, copyBackint)
+	}
+	for _, filePath := range sidAdmOTELogs {
+		copyBundleFile(filePath, copySIDAdmLog)
 	}
 
 	if !s.AgentLogsOnly {
@@ -980,9 +1009,11 @@ func isValidBackintParamPath(p string) bool {
 	return true
 }
 
-// readFileAsSIDAdm reads a file in a child subprocess running under <sid>adm's OS credentials so
-// the root daemon never uses ambient root authority to read <sid>adm-nominated paths.
-func readFileAsSIDAdm(ctx context.Context, src, sid string, exec commandlineexecutor.Execute) ([]byte, error) {
+// readFileAsSIDAdmWithCmd reads a file in a child subprocess running under
+// <sid>adm's OS credentials using executable (e.g. "head" or "tail") bounded to
+// maxBytes so the root daemon never uses ambient root authority to read
+// <sid>adm-nominated paths.
+func readFileAsSIDAdmWithCmd(ctx context.Context, src, sid, executable, maxBytes string, exec commandlineexecutor.Execute) ([]byte, error) {
 	if !sidRegex.MatchString(sid) {
 		return nil, fmt.Errorf("invalid SID %q for reading file as <sid>adm", sid)
 	}
@@ -991,8 +1022,8 @@ func readFileAsSIDAdm(ctx context.Context, src, sid string, exec commandlineexec
 	}
 	res := exec(ctx, commandlineexecutor.Params{
 		User:       fmt.Sprintf("%sadm", strings.ToLower(sid)),
-		Executable: "head",
-		Args:       []string{"-c", maxBackintParamFileBytes, "--", src},
+		Executable: executable,
+		Args:       []string{"-c", maxBytes, "--", src},
 		Timeout:    backintReadTimeoutSec,
 	})
 	if res.Error != nil {
@@ -1010,9 +1041,14 @@ func readFileAsSIDAdm(ctx context.Context, src, sid string, exec commandlineexec
 	return []byte(res.StdOut), nil
 }
 
-// copyFileAsSIDAdm reads src as <sid>adm and writes its contents into dst inside the bundle folder.
-func copyFileAsSIDAdm(ctx context.Context, src, dst, sid string, exec commandlineexecutor.Execute, fs filesystem.FileSystem) error {
-	content, err := readFileAsSIDAdm(ctx, src, sid, exec)
+// readFileAsSIDAdm reads a Backint parameter file in a child subprocess running
+// under <sid>adm's OS credentials.
+func readFileAsSIDAdm(ctx context.Context, src, sid string, exec commandlineexecutor.Execute) ([]byte, error) {
+	return readFileAsSIDAdmWithCmd(ctx, src, sid, "head", maxBackintParamFileBytes, exec)
+}
+
+func copyFileAsSIDAdmWithCmd(ctx context.Context, src, dst, sid, executable, maxBytes string, exec commandlineexecutor.Execute, fs filesystem.FileSystem) error {
+	content, err := readFileAsSIDAdmWithCmd(ctx, src, sid, executable, maxBytes, exec)
 	if err != nil {
 		return err
 	}
@@ -1026,6 +1062,18 @@ func copyFileAsSIDAdm(ctx context.Context, src, dst, sid string, exec commandlin
 	defer dstFD.Close()
 	_, err = fs.WriteStringToFile(dstFD, string(content))
 	return err
+}
+
+// copyFileAsSIDAdm reads a Backint parameter file as <sid>adm and writes its
+// contents into dst inside the bundle folder.
+func copyFileAsSIDAdm(ctx context.Context, src, dst, sid string, exec commandlineexecutor.Execute, fs filesystem.FileSystem) error {
+	return copyFileAsSIDAdmWithCmd(ctx, src, dst, sid, "head", maxBackintParamFileBytes, exec, fs)
+}
+
+// copyOTELogAsSIDAdm reads up to the most recent maxSIDAdmOTELogBytes of an OTE
+// log file as <sid>adm and writes its contents into dst inside the bundle folder.
+func copyOTELogAsSIDAdm(ctx context.Context, src, dst, sid string, exec commandlineexecutor.Execute, fs filesystem.FileSystem) error {
+	return copyFileAsSIDAdmWithCmd(ctx, src, dst, sid, "tail", maxSIDAdmOTELogBytes, exec, fs)
 }
 
 func (s *SupportBundle) backintParameterFiles(ctx context.Context, globalPath, sid string, exec commandlineexecutor.Execute, fs filesystem.FileSystem) []string {
@@ -1173,6 +1221,79 @@ func (s *SupportBundle) agentOTELogFiles(ctx context.Context, agentOTEFilesPath 
 		res = append(res, path.Join(agentOTEFilesPath, fd.Name()))
 	}
 	return res
+}
+
+// sidAdmOTELogFiles enumerates regular OTE log files from <sid>adm's per-user
+// state directory in a subprocess running under <sid>adm's credentials so root
+// never traverses <sid>adm-controlled paths with ambient root authority.
+func (s *SupportBundle) sidAdmOTELogFiles(ctx context.Context, sid string, exec commandlineexecutor.Execute) []string {
+	if !sidRegex.MatchString(sid) || exec == nil {
+		return nil
+	}
+	username := strings.ToLower(sid) + "adm"
+	lookup := s.lookupUser
+	if lookup == nil {
+		lookup = user.Lookup
+	}
+	homeDir := ""
+	if u, err := lookup(username); err == nil && u != nil && u.HomeDir != "" {
+		homeDir = u.HomeDir
+	} else {
+		// Under nocgo builds, os/user only parses /etc/passwd; fall back to
+		// `getent passwd` so LDAP/SSSD/NSS <sid>adm accounts resolve.
+		res := exec(ctx, commandlineexecutor.Params{
+			Executable: "getent",
+			Args:       []string{"passwd", username},
+			Timeout:    backintReadTimeoutSec,
+		})
+		if res.Error == nil && res.ExitCode == 0 {
+			for _, line := range strings.Split(res.StdOut, "\n") {
+				fields := strings.Split(strings.TrimSpace(line), ":")
+				if len(fields) >= 6 && fields[0] == username && fields[5] != "" {
+					homeDir = fields[5]
+					break
+				}
+			}
+		}
+	}
+	if homeDir == "" {
+		return nil
+	}
+	cleanHome := path.Clean(homeDir)
+	if !strings.HasPrefix(cleanHome, "/") || cleanHome == "/" {
+		return nil
+	}
+	// Omit trailing slash so `find -P` never follows a symlink at the directory itself.
+	dir := cleanHome + "/.local/state/google-cloud-sap-agent"
+	res := exec(ctx, commandlineexecutor.Params{
+		User:       fmt.Sprintf("%sadm", strings.ToLower(sid)),
+		Executable: "find",
+		Args:       []string{"-P", dir, "-maxdepth", "1", "-type", "f", "-name", "*.log*"},
+		Timeout:    backintReadTimeoutSec,
+	})
+	if res.Error != nil || res.ExitCode != 0 {
+		if !strings.Contains(res.StdErr, "No such file or directory") {
+			s.oteLogger.LogErrorToFileAndConsole(ctx, "Error while reading directory: "+dir, fmt.Errorf("exit=%d err=%v stderr=%s", res.ExitCode, res.Error, strings.TrimSpace(res.StdErr)))
+		}
+		return nil
+	}
+	var resPaths []string
+	for _, line := range strings.Split(res.StdOut, "\n") {
+		p := strings.TrimSpace(line)
+		if p == "" || strings.ContainsRune(p, 0) || strings.Contains(p, `\`) {
+			continue
+		}
+		if !strings.HasPrefix(p, dir+"/") || path.Dir(p) != dir || path.Clean(p) != p {
+			continue
+		}
+		resPaths = append(resPaths, p)
+	}
+	sort.Strings(resPaths)
+	if len(resPaths) > maxSIDAdmOTELogFiles {
+		s.oteLogger.LogMessageToFileAndConsole(ctx, fmt.Sprintf("Found %d OTE log files in %s; capping collection to %d files.", len(resPaths), dir, maxSIDAdmOTELogFiles))
+		resPaths = resPaths[:maxSIDAdmOTELogFiles]
+	}
+	return resPaths
 }
 
 func (s *SupportBundle) agentLogFiles(ctx context.Context, linuxLogFilesPath string, fu filesystem.FileSystem) []string {
