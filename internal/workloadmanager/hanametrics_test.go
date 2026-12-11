@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,7 @@ import (
 	"github.com/GoogleCloudPlatform/sapagent/internal/configuration"
 	"github.com/GoogleCloudPlatform/sapagent/internal/instanceinfo"
 	"github.com/GoogleCloudPlatform/workloadagentplatform/sharedlibraries/commandlineexecutor"
+	"github.com/GoogleCloudPlatform/workloadagentplatform/sharedlibraries/configurablemetrics"
 	"github.com/GoogleCloudPlatform/workloadagentplatform/sharedlibraries/gce/fake"
 
 	metricpb "google.golang.org/genproto/googleapis/api/metric"
@@ -46,6 +48,7 @@ import (
 	configpb "github.com/GoogleCloudPlatform/sapagent/protos/configuration"
 	sapb "github.com/GoogleCloudPlatform/sapagent/protos/sapapp"
 	wpb "github.com/GoogleCloudPlatform/sapagent/protos/wlmvalidation"
+	cmpb "github.com/GoogleCloudPlatform/workloadagentplatform/sharedprotos/configurablemetrics"
 	spb "github.com/GoogleCloudPlatform/workloadagentplatform/sharedprotos/system"
 )
 
@@ -1105,6 +1108,7 @@ func TestCollectHANAMetricsFromConfig(t *testing.T) {
 				"oldest_snapshot_backup_tenant_name":        "",
 				"oldest_last_snapshot_backup_timestamp_utc": "",
 				"transparent_hugepages":                     "disabled",
+				"hana_autostart":                            "",
 				"ha_in_same_zone":                           "",
 				"ha_instance_site":                          "INSTANCE_SITE_UNDEFINED",
 				"dr_in_same_region":                         "",
@@ -1158,6 +1162,11 @@ func TestCollectHANAMetricsFromConfig(t *testing.T) {
 				}
 				if params.Executable == "test" {
 					return commandlineexecutor.Result{}
+				}
+				if params.Executable == "sh" {
+					if len(params.Args) == 2 && strings.Contains(params.Args[1], "Autostart") {
+						return commandlineexecutor.Result{StdOut: "Autostart=0"}
+					}
 				}
 				return commandlineexecutor.Result{}
 			},
@@ -1240,6 +1249,7 @@ func TestCollectHANAMetricsFromConfig(t *testing.T) {
 				"oldest_snapshot_backup_tenant_name":        "",
 				"oldest_last_snapshot_backup_timestamp_utc": oldestLastSnapshotBackupTime,
 				"transparent_hugepages":                     "enabled",
+				"hana_autostart":                            "0",
 				"ha_in_same_zone":                           "other-instance-1",
 				"ha_instance_site":                          "HANA_PRIMARY",
 				"dr_in_same_region":                         "dr-instance-1",
@@ -1729,6 +1739,77 @@ func TestCheckDRRegions(t *testing.T) {
 			got := checkDRRegions(context.Background(), "sidadm", test.params)
 			if got != test.want {
 				t.Errorf("checkDRRegions() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestHANAAutostartMetric(t *testing.T) {
+	cd := &cdpb.CollectionDefinition{}
+	if err := protojson.Unmarshal(configuration.DefaultCollectionDefinition, cd); err != nil {
+		t.Fatalf("Failed to load collection definition: %v", err)
+	}
+	var autostartMetric *cmpb.OSCommandMetric
+	for _, m := range cd.GetWorkloadValidation().GetValidationHana().GetOsCommandMetrics() {
+		if m.GetMetricInfo().GetLabel() == "hana_autostart" {
+			autostartMetric = m
+			break
+		}
+	}
+	if autostartMetric == nil {
+		t.Fatal("hana_autostart metric not found in DefaultCollectionDefinition")
+	}
+
+	tests := []struct {
+		name           string
+		sapservicesFmt string
+		profileContent string
+		want           string
+	}{
+		{
+			name:           "SpacedAutostartEnabled",
+			sapservicesFmt: "# commented pf=/ignored/HDB_HDB99_host\nLD_LIBRARY_PATH=/usr/sap/HDB/HDB00/exe /usr/sap/HDB/HDB00/exe/sapstartsrv pf=%s -D -u hdbadm\n",
+			profileContent: "SAPSYSTEMNAME = HDB\nAutostart = 1\n",
+			want:           "1",
+		},
+		{
+			name:           "CompactAutostartDisabledWithOverride",
+			sapservicesFmt: "LD_LIBRARY_PATH=/usr/sap/HDB/HDB00/exe /usr/sap/HDB/HDB00/exe/sapstartsrv pf=%s -D -u hdbadm\n",
+			profileContent: "Autostart = 1\nAutostart=0\n",
+			want:           "0",
+		},
+		{
+			name:           "CommentedOrMissingAutostart",
+			sapservicesFmt: "LD_LIBRARY_PATH=/usr/sap/HDB/HDB00/exe /usr/sap/HDB/HDB00/exe/sapstartsrv pf=%s -D -u hdbadm\n",
+			profileContent: "# Autostart = 1\nSAPSYSTEM = 00\n",
+			want:           "",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			profilePath := filepath.Join(dir, "HDB_HDB00_host")
+			if err := os.WriteFile(profilePath, []byte(test.profileContent), 0644); err != nil {
+				t.Fatalf("os.WriteFile(profile) failed: %v", err)
+			}
+			sapservicesPath := filepath.Join(dir, "sapservices")
+			if err := os.WriteFile(sapservicesPath, []byte(fmt.Sprintf(test.sapservicesFmt, profilePath)), 0644); err != nil {
+				t.Fatalf("os.WriteFile(sapservices) failed: %v", err)
+			}
+
+			exec := func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
+				args := append([]string(nil), params.Args...)
+				for i, a := range args {
+					args[i] = strings.ReplaceAll(a, "/usr/sap/sapservices", sapservicesPath)
+				}
+				params.Args = args
+				return commandlineexecutor.ExecuteCommand(ctx, params)
+			}
+
+			gotKey, gotVal := configurablemetrics.CollectOSCommandMetric(t.Context(), autostartMetric, exec, "rhel")
+			if gotKey != "hana_autostart" || gotVal != test.want {
+				t.Errorf("CollectOSCommandMetric() = (%q, %q), want (%q, %q)", gotKey, gotVal, "hana_autostart", test.want)
 			}
 		})
 	}

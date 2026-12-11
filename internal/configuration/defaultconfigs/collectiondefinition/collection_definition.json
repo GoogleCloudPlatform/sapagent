@@ -1,6 +1,6 @@
 {
   "workload_validation": {
-    "version": 38,
+    "version": 39,
     "validation_system": {
       "system_metrics": [
         {
@@ -1172,6 +1172,32 @@
             },
             "if_false": {
               "value_from_literal": "disabled"
+            }
+          }
+        },
+        {
+          "metric_info": {
+            "type": "workload.googleapis.com/sap/validation/hana",
+            "label": "hana_autostart"
+          },
+          "os_vendor": "ALL",
+          "command": "sh",
+          "args": [
+            "-c",
+            "P=$(grep -v '^[[:space:]]*#' /usr/sap/sapservices | grep -oE 'pf=[^[:space:]]+_HDB[0-9]+_[^[:space:]]+' | head -1 | cut -d= -f2); [ -n \"$P\" ] && grep -E '^[[:space:]]*Autostart[[:space:]]*=' \"$P\" | tail -1"
+          ],
+          "and_eval_rules": {
+            "eval_rules": [
+              {
+                "output_source": "STDOUT",
+                "output_contains": "="
+              }
+            ],
+            "if_true": {
+              "value_from_regex": "=\\s*(\\d+)"
+            },
+            "if_false": {
+              "value_from_literal": ""
             }
           }
         }
