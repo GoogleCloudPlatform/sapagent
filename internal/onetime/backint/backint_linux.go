@@ -100,7 +100,7 @@ func (b *Backint) SetFlags(fs *flag.FlagSet) {
 	fs.StringVar(&b.BackupLevel, "l", "", "The type of backup, only usable if the function (-f) is backup")
 	fs.StringVar(&b.LogPath, "log-path", "", "The log path to write the log file (optional), default value is /var/log/google-cloud-sap-agent/backint.log")
 	fs.BoolVar(&b.CollectSupportBundleOnFailure, "collect-support-bundle-on-failure", true, "Collect support bundle if the command fails. (optional) Default: true")
-	fs.StringVar(&b.SupportBundlePath, "support-bundle-path", "", "The directory path where the support bundle will be created if collected on failure (optional), default value is /tmp/google-cloud-sap-agent/")
+	fs.StringVar(&b.SupportBundlePath, "support-bundle-path", "", "The directory path where the support bundle will be created if collected on failure (optional), defaults to /var/lib/google-cloud-sap-agent/bundles/ for root or ~/.local/state/google-cloud-sap-agent/bundles/ for non-root users")
 	fs.BoolVar(&b.help, "h", false, "Display help")
 	fs.StringVar(&b.LogLevel, "loglevel", "info", "Sets the logging level for a log file")
 }

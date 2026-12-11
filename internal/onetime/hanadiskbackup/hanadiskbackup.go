@@ -318,7 +318,7 @@ func (s *Snapshot) SetFlags(fs *flag.FlagSet) {
 	fs.StringVar(&s.SnapshotPrefix, "snapshot-prefix", "", "Prefix for the snapshot name. Eg: if snapshot-prefix is 'myprefix', the snapshot name will be 'myprefix-timestampinutc-diskname'. Snapshot names have a 63 character limit, and if the generated name exceeds this limit, it will be truncated.")
 	fs.IntVar(&s.HANAQueryTimeout, "hana-query-timeout", 600, "Timeout for HANA database queries in seconds. (optional) Default: 600")
 	fs.BoolVar(&s.CollectSupportBundleOnFailure, "collect-support-bundle-on-failure", true, "Collect support bundle if the command fails. (optional) Default: true")
-	fs.StringVar(&s.SupportBundlePath, "support-bundle-path", "", "The directory path where the support bundle will be created if collected on failure (optional), default value is /tmp/google-cloud-sap-agent/")
+	fs.StringVar(&s.SupportBundlePath, "support-bundle-path", "", "The directory path where the support bundle will be created if collected on failure (optional), defaults to /var/lib/google-cloud-sap-agent/bundles/ for root or ~/.local/state/google-cloud-sap-agent/bundles/ for non-root users")
 }
 
 // Execute executes the subcommand interface for hanadiskbackup.

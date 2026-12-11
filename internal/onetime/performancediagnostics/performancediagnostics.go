@@ -27,7 +27,9 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/user"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -61,7 +63,7 @@ import (
 )
 
 const (
-	bundlePath      = `/tmp/google-cloud-sap-agent/`
+	bundlePath      = `/var/lib/google-cloud-sap-agent/bundles/`
 	timeStampFormat = time.TimeOnly
 	// TODO: Fine tune frequency and data point default values.
 	minFrequency           = 5
@@ -187,7 +189,7 @@ func (d *Diagnose) SetFlags(fs *flag.FlagSet) {
 	fs.StringVar(&d.BackintConfigFile, "backint-config-file", "", "Sets the path to backint parameters file. Must be present if type includes backup operation. (optional)")
 	fs.StringVar(&d.OutputBucket, "output-bucket", "", "Sets the bucket name to upload the final zipped report to. (optional)")
 	fs.StringVar(&d.OutputFileName, "output-file-name", "", "Sets the name for generated output file. (optional) Default: performance-diagnostics-<current_timestamp>")
-	fs.StringVar(&d.OutputFilePath, "output-file-path", "", fmt.Sprintf("Sets the path to save the output file. (optional) Default: %v", bundlePath))
+	fs.StringVar(&d.OutputFilePath, "output-file-path", "", fmt.Sprintf("Sets the path to save the output file. (optional) Default: %v for root or ~/.local/state/google-cloud-sap-agent/bundles/ for non-root users", bundlePath))
 	fs.StringVar(&d.HyperThreading, "hyper-threading", "default", "Sets hyper threading settings for X4 machines")
 	fs.IntVar(&d.Frequency, "frequency", minFrequency, fmt.Sprintf("Sets the frequency in seconds for HANA compute metrics collection. (optional) (min: %v) Default: %v", minFrequency, minFrequency))
 	fs.IntVar(&d.TotalDataPoints, "total-points", defaultTotalDataPoints, fmt.Sprintf("Sets the total data points for HANA compute metrics collection. (optional) (min: %v) Default: %v", minTotalDataPoints, defaultTotalDataPoints))
@@ -242,7 +244,7 @@ func (d *Diagnose) diagnosticsHandler(ctx context.Context, opts *options) (strin
 	}
 
 	destFilesPath := path.Join(d.OutputFilePath, d.OutputFileName)
-	if err := opts.fs.MkdirAll(destFilesPath, 0770); err != nil {
+	if err := opts.fs.MkdirAll(destFilesPath, 0700); err != nil {
 		errMessage := fmt.Sprintf("error while creating a new directory: %s", destFilesPath)
 		d.oteLogger.LogErrorToFileAndConsole(ctx, errMessage, err)
 		return errMessage, subcommands.ExitFailure
@@ -388,8 +390,9 @@ func (d *Diagnose) validateParams(ctx context.Context) error {
 		}
 	}
 	if d.OutputFilePath == "" {
-		log.CtxLogger(ctx).Debugw("No path for bundle provided. Setting bundle path to default", "path", bundlePath)
-		d.OutputFilePath = bundlePath
+		defaultDir := defaultBundleDir(os.Geteuid, user.LookupId)
+		log.CtxLogger(ctx).Debugw("No path for bundle provided. Setting bundle path to default", "path", defaultDir)
+		d.OutputFilePath = defaultDir
 	}
 	if d.OutputFileName == "" {
 		timestamp := time.Now().Unix()
@@ -397,6 +400,17 @@ func (d *Diagnose) validateParams(ctx context.Context) error {
 		log.CtxLogger(ctx).Debugw("No name for bundle provided. Setting bundle name using timestamp", "bundle_name", timestamp)
 	}
 	return nil
+}
+
+func defaultBundleDir(geteuid func() int, lookupUserID func(string) (*user.User, error)) string {
+	uid := geteuid()
+	if uid == 0 {
+		return bundlePath
+	}
+	if u, err := lookupUserID(strconv.Itoa(uid)); err == nil && u != nil && u.HomeDir != "" {
+		return filepath.Join(u.HomeDir, ".local", "state", "google-cloud-sap-agent", "bundles") + "/"
+	}
+	return bundlePath
 }
 
 func (d *Diagnose) runConfigureInstanceOTE(ctx context.Context, opts *options) subcommands.ExitStatus {
@@ -454,13 +468,13 @@ func (d *Diagnose) computeData(ctx context.Context, opts *options) error {
 
 	// Create a new directory for "compute".
 	computePath := path.Join(d.OutputFilePath, d.OutputFileName, "compute")
-	if err := opts.fs.MkdirAll(computePath, 0770); err != nil {
+	if err := opts.fs.MkdirAll(computePath, 0700); err != nil {
 		return fmt.Errorf("error while creating a new directory: %v", err)
 	}
 
 	// Create a new file to write the report. If the file already
 	// exists, truncate it to ensure only the latest data is written.
-	f, err := opts.fs.OpenFile(path.Join(computePath, "hana-compute-resources.txt"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0660)
+	f, err := opts.fs.OpenFile(path.Join(computePath, "hana-compute-resources.txt"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return fmt.Errorf("error while opening file: %v", err)
 	}
@@ -751,7 +765,7 @@ func (d *Diagnose) backup(ctx context.Context, opts *options) []error {
 	var errs []error
 	d.oteLogger.LogUsageAction(usagemetrics.PerformanceDiagnosticsBackup)
 	backupPath := path.Join(d.OutputFilePath, d.OutputFileName, "backup")
-	if err := opts.fs.MkdirAll(backupPath, 0770); err != nil {
+	if err := opts.fs.MkdirAll(backupPath, 0700); err != nil {
 		errs = append(errs, err)
 		return errs
 	}
@@ -914,7 +928,7 @@ func (d *Diagnose) runFIOCommands(ctx context.Context, opts *options) []error {
 	d.oteLogger.LogMessageToFileAndConsole(ctx, "Running FIO commands...")
 	d.oteLogger.LogUsageAction(usagemetrics.PerformanceDiagnosticsFIO)
 	targetPath := path.Join(d.OutputFilePath, d.OutputFileName, "io")
-	if err := opts.fs.MkdirAll(targetPath, 0770); err != nil {
+	if err := opts.fs.MkdirAll(targetPath, 0700); err != nil {
 		errs = append(errs, fmt.Errorf("error while creating a new directory: %s, error %s", targetPath, err.Error()))
 		return errs
 	}
@@ -946,7 +960,7 @@ func execAndWriteToFile(ctx context.Context, opFile, targetPath string, params c
 	if res.ExitCode != 0 && res.StdErr != "" {
 		return fmt.Errorf("error while executing %s command %v", res.StdErr, res.ExitCode)
 	}
-	f, err := opts.fs.OpenFile(path.Join(targetPath, opFile), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0660)
+	f, err := opts.fs.OpenFile(path.Join(targetPath, opFile), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -973,7 +987,7 @@ func (d *Diagnose) addToBundle(ctx context.Context, paths []moveFiles, fs filesy
 			return err
 		}
 		defer srcFD.Close()
-		if dstFD, err = fs.Create(p.newPath); err != nil {
+		if dstFD, err = fs.OpenFile(p.newPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600); err != nil {
 			return err
 		}
 		defer dstFD.Close()
@@ -1043,7 +1057,7 @@ func (d *Diagnose) createTempParamFile(ctx context.Context, fs filesystem.FileSy
 		d.BackintConfigFile = path.Join(d.OutputFilePath, d.OutputFileName, "backup/backint-config.json")
 	}
 
-	f, err := fs.Create(d.BackintConfigFile)
+	f, err := fs.OpenFile(d.BackintConfigFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
@@ -1089,22 +1103,37 @@ func (d *Diagnose) getParamFileName() string {
 
 // zipSource zips the source folder and saves it at the target location.
 func zipSource(source, target string, fs filesystem.FileSystem, z zipper.Zipper) error {
-	// Creating zip at a temporary location to prevent a blank zip file from
-	// being created in the final bundle.
-	tempZip := "/tmp/temp-performance-diagnostics.zip"
-	f, err := fs.Create(tempZip)
+	// Creating zip at a temporary location in the bundle parent directory to
+	// prevent a blank zip file from being created in the final bundle and avoid
+	// staging in shared /tmp.
+	tempZip := path.Join(path.Dir(source), fmt.Sprintf("tmp-%s.zip", path.Base(source)))
+	f, err := fs.OpenFile(tempZip, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	writer := z.NewWriter(f)
-	defer z.Close(writer)
-
-	err = fs.WalkAndZip(source, z, writer)
-	if err != nil {
+	if err := fs.WalkAndZip(source, z, writer); err != nil {
+		_ = z.Close(writer)
+		_ = f.Close()
+		fs.RemoveAll(tempZip)
 		return err
 	}
-	return fs.Rename(tempZip, target)
+	// Close the zip writer and backing file before renaming so the central
+	// directory is flushed and write/close errors are not silently dropped.
+	if err := z.Close(writer); err != nil {
+		_ = f.Close()
+		fs.RemoveAll(tempZip)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		fs.RemoveAll(tempZip)
+		return err
+	}
+	if err := fs.Rename(tempZip, target); err != nil {
+		fs.RemoveAll(tempZip)
+		return err
+	}
+	return nil
 }
 
 // removeDestinationFolder removes the destination folder.

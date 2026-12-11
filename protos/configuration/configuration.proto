@@ -47,7 +47,7 @@ message Configuration {
   UAPConfiguration uap_configuration = 12;
   reserved 13;
   reserved "gcbdr_configuration";
-  PubSubActions pub_sub_actions = 14;
+  PubSubActions pub_sub_actions = 14 [deprecated = true];
   ParameterManagerConfig parameter_manager_config = 15;
 }
 
@@ -251,6 +251,8 @@ message UAPConfiguration {
   google.protobuf.BoolValue test_channel_enabled = 2;
 }
 
+// PubSubActions is deprecated and has no effect. This message is kept so that
+// existing configuration files still parse.
 message PubSubActions {
   string actions_subscription_id = 1;
   string topic_id = 2;

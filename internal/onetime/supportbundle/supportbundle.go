@@ -29,10 +29,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/user"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -57,6 +60,7 @@ import (
 	cpb "google.golang.org/genproto/googleapis/monitoring/v3"
 	mpb "google.golang.org/genproto/googleapis/monitoring/v3"
 	mrpb "google.golang.org/genproto/googleapis/monitoring/v3"
+	configurationpb "github.com/GoogleCloudPlatform/sapagent/protos/configuration"
 	ipb "github.com/GoogleCloudPlatform/sapagent/protos/instanceinfo"
 	systempb "github.com/GoogleCloudPlatform/workloadagentplatform/sharedprotos/system"
 )
@@ -244,7 +248,7 @@ func (h zipperHelper) Close(w *zip.Writer) error {
 }
 
 const (
-	destFilePathPrefix    = `/tmp/google-cloud-sap-agent/`
+	destFilePathPrefix    = `/var/lib/google-cloud-sap-agent/bundles/`
 	linuxConfigFilePath   = `/etc/google-cloud-sap-agent/configuration.json`
 	linuxLogFilesPath     = `/var/log/`
 	agentOnetimeFilesPath = `/var/log/google-cloud-sap-agent/`
@@ -443,7 +447,7 @@ func (s *SupportBundle) SetFlags(fs *flag.FlagSet) {
 	fs.StringVar(&s.LogLevel, "loglevel", "info", "Sets the logging level for a log file")
 	fs.StringVar(&s.ResultBucket, "result-bucket", "", "Name of the result bucket where bundle zip is uploaded")
 	fs.StringVar(&s.BundleName, "bundle-name", "", "Name of the support bundle file to be created (optional)")
-	fs.StringVar(&s.SupportBundlePath, "support-bundle-path", "", "The directory path where the support bundle will be created (optional), default value is /tmp/google-cloud-sap-agent/")
+	fs.StringVar(&s.SupportBundlePath, "support-bundle-path", "", "The directory path where the support bundle will be created (optional), defaults to /var/lib/google-cloud-sap-agent/bundles/ for root or ~/.local/state/google-cloud-sap-agent/bundles/ for non-root users")
 	fs.StringVar(&s.LogPath, "log-path", "", "The log path to write the log file (optional), default value is /var/log/google-cloud-sap-agent/supportbundle.log")
 	fs.BoolVar(&s.RecentOnly, "recent-only", false, "Indicate if only recent log files are to be collected - collects the most recent 3 log files by default")
 }
@@ -475,7 +479,7 @@ func (s *SupportBundle) Execute(ctx context.Context, f *flag.FlagSet, args ...an
 // Run executes the command and returns the message and exit status.
 func (s *SupportBundle) Run(ctx context.Context, opts *onetime.RunOptions, exec commandlineexecutor.Execute) (string, subcommands.ExitStatus) {
 	s.oteLogger = onetime.CreateOTELogger(opts.DaemonMode)
-	return s.supportBundleHandler(ctx, destFilePathPrefix, exec, filesystem.Helper{}, zipperHelper{}, opts.CloudProperties)
+	return s.supportBundleHandler(ctx, defaultBundleDir(os.Geteuid, user.LookupId), exec, filesystem.Helper{}, zipperHelper{}, opts.CloudProperties)
 }
 
 // CollectAgentSupport collects the agent support bundle on the local machine.
@@ -497,9 +501,24 @@ func CollectAgentSupportWithPath(ctx context.Context, f *flag.FlagSet, lp log.Pa
 	return s.Execute(ctx, f, lp, cp)
 }
 
+// defaultBundleDir returns the default staging directory (with trailing slash)
+// for support bundles. Root writes to /var/lib/google-cloud-sap-agent/bundles/;
+// non-root users (e.g. <sid>adm during Backint failure collection) write to a
+// user-owned directory resolved from the user database for the effective UID.
+func defaultBundleDir(geteuid func() int, lookupUserID func(string) (*user.User, error)) string {
+	uid := geteuid()
+	if uid == 0 {
+		return destFilePathPrefix
+	}
+	if u, err := lookupUserID(strconv.Itoa(uid)); err == nil && u != nil && u.HomeDir != "" {
+		return filepath.Join(u.HomeDir, ".local", "state", "google-cloud-sap-agent", "bundles") + "/"
+	}
+	return destFilePathPrefix
+}
+
 func (s *SupportBundle) supportBundleHandler(ctx context.Context, destFilePathPrefix string, exec commandlineexecutor.Execute, fs filesystem.FileSystem, z zipper.Zipper, cp *ipb.CloudProperties) (string, subcommands.ExitStatus) {
-	// Override the default destination directory (/tmp/google-cloud-sap-agent/) when a custom
-	// -support-bundle-path is provided, ensuring a trailing slash for bundle creation and rotation.
+	// Override the default destination directory when a custom -support-bundle-path
+	// is provided, ensuring a trailing slash for bundle creation and rotation.
 	if s.SupportBundlePath != "" {
 		destFilePathPrefix = strings.TrimSuffix(s.SupportBundlePath, "/") + "/"
 	}
@@ -515,7 +534,7 @@ func (s *SupportBundle) supportBundleHandler(ctx context.Context, destFilePathPr
 		s.BundleName = fmt.Sprintf("supportbundle-%s-%s", s.Hostname, strings.Replace(time.Now().Format(time.RFC3339), ":", "-", -1))
 	}
 	destFilesPath := fmt.Sprintf("%s%s", destFilePathPrefix, s.BundleName)
-	if err := fs.MkdirAll(destFilesPath, 0777); err != nil {
+	if err := fs.MkdirAll(destFilesPath, 0700); err != nil {
 		errMessage := "Error while making directory: " + destFilesPath
 		s.oteLogger.LogErrorToFileAndConsole(ctx, errMessage, err)
 		return errMessage, subcommands.ExitFailure
@@ -534,7 +553,7 @@ func (s *SupportBundle) supportBundleHandler(ctx context.Context, destFilePathPr
 	s.TenantSid = strings.ToUpper(s.TenantSid)
 
 
-	reqFilePaths := []string{linuxConfigFilePath}
+	var reqFilePaths []string
 	var backintParamFiles []string
 	globalPath := fmt.Sprintf(`/usr/sap/%s/SYS/global/hdb`, s.Sid)
 
@@ -615,6 +634,15 @@ func (s *SupportBundle) supportBundleHandler(ctx context.Context, destFilePathPr
 				failureMsgs = append(failureMsgs, errMessage)
 			}
 		}
+	}
+	if destPath, err := confinedSubpath(destFilesPath, linuxConfigFilePath); err != nil {
+		errMessage := "Error while copying file: " + linuxConfigFilePath
+		s.oteLogger.LogErrorToFileAndConsole(ctx, errMessage, err)
+		failureMsgs = append(failureMsgs, errMessage)
+	} else if err := copySanitizedAgentConfig(linuxConfigFilePath, destPath, fs); err != nil {
+		errMessage := "Error while copying file: " + linuxConfigFilePath
+		s.oteLogger.LogErrorToFileAndConsole(ctx, errMessage, err)
+		failureMsgs = append(failureMsgs, errMessage)
 	}
 	for _, filePath := range reqFilePaths {
 		copyBundleFile(filePath, false)
@@ -808,14 +836,48 @@ func (s *SupportBundle) anonymizeFile(ctx context.Context, filePath string, fs f
 	return nil
 }
 
+// copySanitizedAgentConfig reads configuration.json, masks sensitive fields via
+// configuration.ConfigToPrint, and writes the sanitized JSON into the bundle.
+// It fails closed on read, empty, or parse errors rather than copying raw
+// unparsed contents that could still contain plaintext credentials.
+func copySanitizedAgentConfig(src, dst string, fs filesystem.FileSystem) error {
+	content, err := fs.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	if len(content) == 0 {
+		return fmt.Errorf("configuration file %q is empty", src)
+	}
+	cfg := &configurationpb.Configuration{}
+	if err := protojson.Unmarshal(content, cfg); err != nil {
+		return err
+	}
+	sanitized, err := protojson.MarshalOptions{
+		Multiline:     true,
+		UseProtoNames: true,
+	}.Marshal(configuration.ConfigToPrint(cfg))
+	if err != nil {
+		return err
+	}
+	if err := fs.MkdirAll(path.Dir(dst), 0700); err != nil {
+		return err
+	}
+	dstFD, err := fs.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer dstFD.Close()
+	_, err = fs.WriteStringToFile(dstFD, string(sanitized))
+	return err
+}
+
 func copyFile(src, dst string, fs filesystem.FileSystem) error {
 	var err error
 	var srcFD, dstFD *os.File
-	var srcinfo os.FileInfo
 
 	destFolder := path.Dir(dst)
 
-	if err := fs.MkdirAll(destFolder, 0777); err != nil {
+	if err := fs.MkdirAll(destFolder, 0700); err != nil {
 		return err
 	}
 	if srcFD, err = fs.Open(src); err != nil {
@@ -823,7 +885,7 @@ func copyFile(src, dst string, fs filesystem.FileSystem) error {
 	}
 	defer srcFD.Close()
 
-	if dstFD, err = fs.Create(dst); err != nil {
+	if dstFD, err = fs.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600); err != nil {
 		return err
 	}
 	defer dstFD.Close()
@@ -831,10 +893,7 @@ func copyFile(src, dst string, fs filesystem.FileSystem) error {
 	if _, err = fs.Copy(dstFD, srcFD); err != nil {
 		return err
 	}
-	if srcinfo, err = fs.Stat(src); err != nil {
-		return err
-	}
-	return fs.Chmod(dst, srcinfo.Mode())
+	return nil
 }
 
 func zipSource(source, target string, fs filesystem.FileSystem, z zipper.Zipper) error {
@@ -842,16 +901,25 @@ func zipSource(source, target string, fs filesystem.FileSystem, z zipper.Zipper)
 	// prevent a blank zip file from being created in the final bundle and avoid
 	// cross-device rename errors when a custom support bundle path is used.
 	tempZip := path.Join(path.Dir(source), fmt.Sprintf("tmp-%s.zip", path.Base(source)))
-	f, err := fs.Create(tempZip)
+	f, err := fs.OpenFile(tempZip, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-
 	writer := z.NewWriter(f)
-	defer z.Close(writer)
-
 	if err := fs.WalkAndZip(source, z, writer); err != nil {
+		_ = z.Close(writer)
+		_ = f.Close()
+		fs.RemoveAll(tempZip)
+		return err
+	}
+	// Close the zip writer and backing file before renaming so the central
+	// directory is flushed and write/close errors are not silently dropped.
+	if err := z.Close(writer); err != nil {
+		_ = f.Close()
+		fs.RemoveAll(tempZip)
+		return err
+	}
+	if err := f.Close(); err != nil {
 		fs.RemoveAll(tempZip)
 		return err
 	}
@@ -901,7 +969,7 @@ func isValidBackintParamPath(p string) bool {
 	if p == "" || !strings.HasPrefix(p, "/") || strings.Contains(p, `\`) || strings.ContainsRune(p, 0) {
 		return false
 	}
-	if p != path.Clean(p) || p == "/" {
+	if p != path.Clean(p) || p == "/" || p == linuxConfigFilePath {
 		return false
 	}
 	for _, disallowed := range []string{"/proc", "/sys", "/dev", "/root"} {
@@ -948,10 +1016,10 @@ func copyFileAsSIDAdm(ctx context.Context, src, dst, sid string, exec commandlin
 	if err != nil {
 		return err
 	}
-	if err := fs.MkdirAll(path.Dir(dst), 0777); err != nil {
+	if err := fs.MkdirAll(path.Dir(dst), 0700); err != nil {
 		return err
 	}
-	dstFD, err := fs.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	dstFD, err := fs.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -1163,7 +1231,7 @@ func (s *SupportBundle) copyVarLogMessagesToBundle(ctx context.Context, destFile
 		s.oteLogger.LogErrorToFileAndConsole(ctx, "Invalid destination path for /var/log/messages", err)
 		return true
 	}
-	destFile, err := fu.OpenFile(destFilePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0777)
+	destFile, err := fu.OpenFile(destFilePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		s.oteLogger.LogErrorToFileAndConsole(ctx, fmt.Sprintf("Error while opening file: %s", destFilePath), err)
 		return true
@@ -1278,7 +1346,7 @@ func (s *SupportBundle) execAndWriteToFile(ctx context.Context, destFilesPath, h
 		s.oteLogger.LogErrorToFileAndConsole(ctx, "Error while executing command", err)
 		return err
 	}
-	f, err := fu.OpenFile(destFilePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0777)
+	f, err := fu.OpenFile(destFilePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		s.oteLogger.LogErrorToFileAndConsole(ctx, "Error while opening the file", err)
 		return err
@@ -1328,7 +1396,7 @@ func (s *SupportBundle) slesPacemakerLogs(ctx context.Context, exec commandlinee
 	// we only need it till first 16 characters to satisfy the hb_report and crm_report command
 	to := time.Now().UTC().String()[:16]
 	from := time.Now().UTC().AddDate(0, 0, -3).String()[:16]
-	if err := fu.MkdirAll(destFilesPath, 0777); err != nil {
+	if err := fu.MkdirAll(destFilesPath, 0700); err != nil {
 		return err
 	}
 	s.oteLogger.LogMessageToFileAndConsole(ctx, "Collecting hb_report...")
@@ -1371,7 +1439,7 @@ func (s *SupportBundle) rhelPacemakerLogs(ctx context.Context, exec commandlinee
 		ArgsToSplit: fmt.Sprintf("--batch --tmp-dir %s", destFilesPath),
 		Timeout:     3600,
 	}
-	if err := fu.MkdirAll(destFilesPath, 0777); err != nil {
+	if err := fu.MkdirAll(destFilesPath, 0700); err != nil {
 		return err
 	}
 	res := exec(ctx, p)
@@ -1461,7 +1529,7 @@ func (s *SupportBundle) collectSapDiscovery(ctx context.Context, baseURL, destFi
 	discovery := entry.JSONPayload.Discovery
 
 	filePath := fmt.Sprintf("%s/%s", destFilePathPrefix, sapDiscoveryFile)
-	f, err := fs.Create(filePath)
+	f, err := fs.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		log.CtxLogger(ctx).Errorw("Error while creating file", "file", filePath, "err", err)
 		return err
@@ -1579,11 +1647,11 @@ func (s *SupportBundle) collectSapEvents(ctx context.Context, baseURL, destFileP
 	}
 
 	eventsFolderPath := path.Join(destFilePathPrefix, "sap_events")
-	if err := fs.MkdirAll(eventsFolderPath, 0777); err != nil {
+	if err := fs.MkdirAll(eventsFolderPath, 0700); err != nil {
 		return fmt.Errorf("failed to create %s events folder: %v", eventsFolderPath, err)
 	}
 	for message, events := range entriesMap {
-		f, err := fs.Create(fmt.Sprintf("%s/se_%s.json", eventsFolderPath, message))
+		f, err := fs.OpenFile(fmt.Sprintf("%s/se_%s.json", eventsFolderPath, message), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 		if err != nil {
 			return fmt.Errorf("failed to create %s file: %v", message, err)
 		}
@@ -1633,7 +1701,7 @@ func (s *SupportBundle) collectMetrics(ctx context.Context, metrics []string, de
 	}
 
 	metricsFolderPath := path.Join(destFilesPath, metricsType)
-	if err := fs.MkdirAll(metricsFolderPath, 0777); err != nil {
+	if err := fs.MkdirAll(metricsFolderPath, 0700); err != nil {
 		errMsgs = append(errMsgs, fmt.Sprintf("Failed to create %s metrics folder: %v", metricsType, err))
 		return errMsgs
 	}
@@ -1657,7 +1725,7 @@ func (s *SupportBundle) collectMetrics(ctx context.Context, metrics []string, de
 			continue
 		}
 
-		f, err := fs.Create(fmt.Sprintf("%s/%s_%s.json", metricsFolderPath, filePrefix, metricFileName))
+		f, err := fs.OpenFile(fmt.Sprintf("%s/%s_%s.json", metricsFolderPath, filePrefix, metricFileName), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 		if err != nil {
 			errMsgs = append(errMsgs, fmt.Sprintf("Error while creating file: %v", err))
 			continue

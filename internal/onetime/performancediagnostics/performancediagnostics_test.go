@@ -24,7 +24,9 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/user"
 	"path"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -337,13 +339,13 @@ func fakeFileSystem(isValid bool) *fake.FileSystem {
 	}
 
 	return &fake.FileSystem{
-		OpenErr:    []error{nil},
-		OpenResp:   []*os.File{&os.File{}},
-		CopyResp:   []int64{0},
-		CopyErr:    []error{nil},
-		CreateResp: []*os.File{&os.File{}},
-		CreateErr:  []error{nil},
-		MkDirErr:   []error{fmt.Errorf("error")},
+		OpenErr:      []error{nil},
+		OpenResp:     []*os.File{&os.File{}},
+		CopyResp:     []int64{0},
+		CopyErr:      []error{nil},
+		OpenFileResp: []*os.File{{}},
+		OpenFileErr:  []error{nil},
+		MkDirErr:     []error{fmt.Errorf("error")},
 	}
 }
 
@@ -822,8 +824,11 @@ func TestAddToBundle(t *testing.T) {
 				if path.oldPath == "" || path.newPath == "" {
 					continue
 				}
-				if _, err := tc.fs.Stat(path.newPath); os.IsNotExist(err) {
+				fi, err := tc.fs.Stat(path.newPath)
+				if os.IsNotExist(err) {
 					t.Errorf("addToBundle(%v, %v) did not create new file: %s", tc.paths, tc.fs, path.newPath)
+				} else if err == nil && fi.Mode().Perm() != 0600 {
+					t.Errorf("addToBundle(%v, %v) created %s with mode %04o, want 0600", tc.paths, tc.fs, path.newPath, fi.Mode().Perm())
 				}
 			}
 		})
@@ -1001,8 +1006,8 @@ func TestCreateTempParamFile(t *testing.T) {
 				return []byte(fileContent), nil
 			},
 			fs: &fake.FileSystem{
-				CreateResp: []*os.File{nil},
-				CreateErr:  []error{fmt.Errorf("error")},
+				OpenFileResp: []*os.File{nil},
+				OpenFileErr:  []error{fmt.Errorf("error")},
 			},
 			wantErr: cmpopts.AnyError,
 		},
@@ -1356,6 +1361,14 @@ func TestExecAndWriteToFile(t *testing.T) {
 }
 
 func TestZipSource(t *testing.T) {
+	openDevNull := func(t *testing.T) *os.File {
+		t.Helper()
+		f, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatalf("os.Open(%q) failed: %v", os.DevNull, err)
+		}
+		return f
+	}
 	tests := []struct {
 		name   string
 		source string
@@ -1369,8 +1382,8 @@ func TestZipSource(t *testing.T) {
 			source: "sampleFile",
 			target: "failure",
 			fu: &fake.FileSystem{
-				CreateErr:  []error{fmt.Errorf("create error")},
-				CreateResp: []*os.File{nil},
+				OpenFileErr:  []error{fmt.Errorf("create error")},
+				OpenFileResp: []*os.File{nil},
 			},
 			z:    mockedZipper{},
 			want: cmpopts.AnyError,
@@ -1380,9 +1393,10 @@ func TestZipSource(t *testing.T) {
 			source: "failure",
 			target: "destFile",
 			fu: &fake.FileSystem{
-				CreateErr:     []error{nil},
-				CreateResp:    []*os.File{&os.File{}},
+				OpenFileErr:   []error{nil},
+				OpenFileResp:  []*os.File{openDevNull(t)},
 				WalkAndZipErr: []error{fmt.Errorf("zip error")},
+				RemoveAllErr:  []error{nil},
 			},
 			z:    mockedZipper{},
 			want: cmpopts.AnyError,
@@ -1392,10 +1406,11 @@ func TestZipSource(t *testing.T) {
 			source: "sampleFile",
 			target: "dest",
 			fu: &fake.FileSystem{
-				CreateErr:     []error{nil},
-				CreateResp:    []*os.File{&os.File{}},
+				OpenFileErr:   []error{nil},
+				OpenFileResp:  []*os.File{openDevNull(t)},
 				WalkAndZipErr: []error{nil},
 				RenameErr:     []error{fmt.Errorf("rename error")},
+				RemoveAllErr:  []error{nil},
 			},
 			z:    mockedZipper{},
 			want: cmpopts.AnyError,
@@ -1405,8 +1420,8 @@ func TestZipSource(t *testing.T) {
 			source: "sampleFile",
 			target: "destFile",
 			fu: &fake.FileSystem{
-				CreateErr:     []error{nil},
-				CreateResp:    []*os.File{&os.File{}},
+				OpenFileErr:   []error{nil},
+				OpenFileResp:  []*os.File{openDevNull(t)},
 				WalkAndZipErr: []error{nil},
 				RenameErr:     []error{nil},
 			},
@@ -1422,6 +1437,64 @@ func TestZipSource(t *testing.T) {
 				t.Errorf("zipSource(%q, %q) = %v, want %v", test.source, test.target, got, test.want)
 			}
 		})
+	}
+}
+
+func TestZipSource_ExclusiveAndMode0600(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcDir := path.Join(tmpDir, "diagbundle")
+	if err := os.MkdirAll(srcDir, 0700); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", srcDir, err)
+	}
+	sampleFile := path.Join(srcDir, "sample.txt")
+	if err := os.WriteFile(sampleFile, []byte("hello"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", sampleFile, err)
+	}
+
+	preExistingTemp := path.Join(tmpDir, "tmp-diagbundle.zip")
+	if err := os.WriteFile(preExistingTemp, []byte("existing"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", preExistingTemp, err)
+	}
+	targetZip := path.Join(srcDir, "diagbundle.zip")
+	if err := zipSource(srcDir, targetZip, filesystem.Helper{}, zipperHelper{}); err == nil {
+		t.Errorf("zipSource(%q, %q) = nil, want O_EXCL error", srcDir, targetZip)
+	}
+	if err := os.Remove(preExistingTemp); err != nil {
+		t.Fatalf("os.Remove(%q) failed: %v", preExistingTemp, err)
+	}
+
+	if err := zipSource(srcDir, targetZip, filesystem.Helper{}, zipperHelper{}); err != nil {
+		t.Fatalf("zipSource(%q, %q) failed: %v", srcDir, targetZip, err)
+	}
+	fi, err := os.Stat(targetZip)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) failed: %v", targetZip, err)
+	}
+	if got := fi.Mode().Perm(); got != 0600 {
+		t.Errorf("os.Stat(%q).Mode().Perm() = %04o, want 0600", targetZip, got)
+	}
+	zr, err := zip.OpenReader(targetZip)
+	if err != nil {
+		t.Fatalf("zip.OpenReader(%q) failed: %v", targetZip, err)
+	}
+	defer zr.Close()
+	if len(zr.File) == 0 {
+		t.Errorf("zip archive %q contains no entries, want sample.txt", targetZip)
+	}
+}
+
+func TestDefaultBundleDir(t *testing.T) {
+	lookup := func(uid string) (*user.User, error) {
+		return &user.User{Uid: uid, HomeDir: "/home/sidadm"}, nil
+	}
+
+	if got := defaultBundleDir(func() int { return 0 }, lookup); got != bundlePath {
+		t.Errorf("defaultBundleDir(euid=0) = %q, want %q", got, bundlePath)
+	}
+
+	wantNonRoot := filepath.Join("/home/sidadm", ".local", "state", "google-cloud-sap-agent", "bundles") + "/"
+	if got := defaultBundleDir(func() int { return 1001 }, lookup); got != wantNonRoot {
+		t.Errorf("defaultBundleDir(euid=1001) = %q, want %q", got, wantNonRoot)
 	}
 }
 
@@ -1620,12 +1693,12 @@ func TestRunConfigureInstanceOTE(t *testing.T) {
 			opts: &options{
 				exec: fakeExecForErr,
 				fs: &fake.FileSystem{
-					OpenErr:    []error{nil},
-					OpenResp:   []*os.File{&os.File{}},
-					CopyResp:   []int64{0},
-					CopyErr:    []error{nil},
-					CreateResp: []*os.File{&os.File{}},
-					CreateErr:  []error{nil},
+					OpenErr:      []error{nil},
+					OpenResp:     []*os.File{&os.File{}},
+					CopyResp:     []int64{0},
+					CopyErr:      []error{nil},
+					OpenFileResp: []*os.File{{}},
+					OpenFileErr:  []error{nil},
 				},
 			},
 			wantStatus: subcommands.ExitUsageError,
@@ -1635,12 +1708,12 @@ func TestRunConfigureInstanceOTE(t *testing.T) {
 			opts: &options{
 				exec: fakeExecForSuccess,
 				fs: &fake.FileSystem{
-					OpenResp:   []*os.File{&os.File{}},
-					OpenErr:    []error{fmt.Errorf("error")},
-					CopyResp:   []int64{0},
-					CopyErr:    []error{fmt.Errorf("error")},
-					CreateResp: []*os.File{&os.File{}},
-					CreateErr:  []error{fmt.Errorf("error")},
+					OpenResp:     []*os.File{&os.File{}},
+					OpenErr:      []error{fmt.Errorf("error")},
+					CopyResp:     []int64{0},
+					CopyErr:      []error{fmt.Errorf("error")},
+					OpenFileResp: []*os.File{{}},
+					OpenFileErr:  []error{fmt.Errorf("error")},
 				},
 			},
 			wantStatus: subcommands.ExitFailure,
@@ -1710,13 +1783,13 @@ func TestPerformDiagnosticsOps(t *testing.T) {
 			opts: &options{
 				exec: fakeExecForSuccess,
 				fs: &fake.FileSystem{
-					OpenErr:    []error{nil},
-					OpenResp:   []*os.File{&os.File{}},
-					CopyResp:   []int64{0},
-					CopyErr:    []error{nil},
-					CreateResp: []*os.File{&os.File{}},
-					CreateErr:  []error{nil},
-					MkDirErr:   []error{fmt.Errorf("error"), fmt.Errorf("error")},
+					OpenErr:      []error{nil},
+					OpenResp:     []*os.File{&os.File{}},
+					CopyResp:     []int64{0},
+					CopyErr:      []error{nil},
+					OpenFileResp: []*os.File{{}},
+					OpenFileErr:  []error{nil},
+					MkDirErr:     []error{fmt.Errorf("error"), fmt.Errorf("error")},
 				},
 			},
 			wantCnt: 4,
@@ -1734,11 +1807,9 @@ func TestPerformDiagnosticsOps(t *testing.T) {
 					OpenResp:              []*os.File{&os.File{}},
 					CopyResp:              []int64{0},
 					CopyErr:               []error{nil},
-					CreateResp:            []*os.File{&os.File{}},
-					CreateErr:             []error{nil},
 					MkDirErr:              []error{fmt.Errorf("error"), fmt.Errorf("error"), nil},
-					OpenFileResp:          []*os.File{&os.File{}},
-					OpenFileErr:           []error{nil},
+					OpenFileResp:          []*os.File{{}, {}},
+					OpenFileErr:           []error{nil, nil},
 					WriteStringToFileResp: []int{0, 1, 1},
 					WriteStringToFileErr:  []error{nil, nil, nil},
 				},
@@ -1771,11 +1842,9 @@ func TestPerformDiagnosticsOps(t *testing.T) {
 					OpenResp:              []*os.File{&os.File{}},
 					CopyResp:              []int64{0},
 					CopyErr:               []error{nil},
-					CreateResp:            []*os.File{&os.File{}},
-					CreateErr:             []error{nil},
 					MkDirErr:              []error{nil},
-					OpenFileResp:          []*os.File{&os.File{}},
-					OpenFileErr:           []error{nil},
+					OpenFileResp:          []*os.File{{}, {}},
+					OpenFileErr:           []error{nil, nil},
 					WriteStringToFileResp: []int{1, 1, 1},
 					WriteStringToFileErr:  []error{nil, nil, nil},
 				},
@@ -1827,8 +1896,8 @@ func TestBackup(t *testing.T) {
 					OpenResp:     []*os.File{&os.File{}},
 					CopyResp:     []int64{0},
 					CopyErr:      []error{nil},
-					CreateResp:   []*os.File{&os.File{}},
-					CreateErr:    []error{nil},
+					OpenFileResp: []*os.File{{}},
+					OpenFileErr:  []error{nil},
 					ReadFileResp: [][]byte{[]byte("sample")},
 					ReadFileErr:  []error{fmt.Errorf("error")},
 					MkDirErr:     []error{fmt.Errorf("error")},
@@ -1850,8 +1919,8 @@ func TestBackup(t *testing.T) {
 					OpenResp:     []*os.File{&os.File{}},
 					CopyResp:     []int64{0},
 					CopyErr:      []error{nil},
-					CreateResp:   []*os.File{&os.File{}},
-					CreateErr:    []error{nil},
+					OpenFileResp: []*os.File{{}},
+					OpenFileErr:  []error{nil},
 					ReadFileResp: [][]byte{[]byte(defaultBackintFileJSON)},
 					ReadFileErr:  []error{nil},
 					MkDirErr:     []error{fmt.Errorf("error")},
@@ -1910,12 +1979,13 @@ func TestDiagnosticsHandler(t *testing.T) {
 			opts: &options{
 				exec: fakeExecForSuccess,
 				fs: &fake.FileSystem{
-					OpenErr:    []error{nil},
-					OpenResp:   []*os.File{&os.File{}},
-					CopyResp:   []int64{0},
-					CopyErr:    []error{nil},
-					CreateResp: []*os.File{&os.File{}},
-					MkDirErr:   []error{fmt.Errorf("error")},
+					OpenErr:      []error{nil},
+					OpenResp:     []*os.File{&os.File{}},
+					CopyResp:     []int64{0},
+					CopyErr:      []error{nil},
+					OpenFileResp: []*os.File{{}},
+					OpenFileErr:  []error{nil},
+					MkDirErr:     []error{fmt.Errorf("error")},
 				},
 			},
 			want: subcommands.ExitFailure,
@@ -1933,14 +2003,13 @@ func TestDiagnosticsHandler(t *testing.T) {
 				fs: &fake.FileSystem{
 					OpenErr:               []error{nil, nil, nil, nil},
 					OpenResp:              []*os.File{&os.File{}, &os.File{}, &os.File{}, &os.File{}},
-					OpenFileResp:          []*os.File{&os.File{}, &os.File{}, &os.File{}, &os.File{}},
-					OpenFileErr:           []error{nil, nil, nil, nil},
+					OpenFileResp:          []*os.File{{}, {}, {}, {}, {}, {}, {}, {}, {}},
+					OpenFileErr:           []error{nil, nil, nil, nil, nil, nil, nil, nil, nil},
 					CopyResp:              []int64{0, 0, 0, 0},
 					CopyErr:               []error{nil, nil, nil, nil},
-					CreateResp:            []*os.File{&os.File{}, &os.File{}, &os.File{}, &os.File{}},
-					CreateErr:             []error{nil, nil, nil, nil},
 					MkDirErr:              []error{nil, nil},
 					WalkAndZipErr:         []error{fmt.Errorf("error")},
+					RemoveAllErr:          []error{nil},
 					WriteStringToFileResp: []int{0, 0, 0, 0},
 					WriteStringToFileErr:  []error{nil, nil, nil, nil},
 				},
@@ -1995,12 +2064,12 @@ func TestRunBackint(t *testing.T) {
 				exec:   fakeExecForSuccess,
 				config: &bpb.BackintConfiguration{Bucket: "sample"},
 				fs: &fake.FileSystem{
-					OpenErr:    []error{nil, nil},
-					OpenResp:   []*os.File{&os.File{}, &os.File{}},
-					CopyResp:   []int64{0, 0},
-					CopyErr:    []error{nil, nil},
-					CreateResp: []*os.File{&os.File{}, &os.File{}},
-					CreateErr:  []error{nil, nil},
+					OpenErr:      []error{nil, nil},
+					OpenResp:     []*os.File{&os.File{}, &os.File{}},
+					CopyResp:     []int64{0, 0},
+					CopyErr:      []error{nil, nil},
+					OpenFileResp: []*os.File{{}, {}},
+					OpenFileErr:  []error{nil, nil},
 				},
 			},
 			wantErr: cmpopts.AnyError,

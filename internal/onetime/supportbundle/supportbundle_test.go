@@ -28,7 +28,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/user"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -213,6 +215,16 @@ func (mfu mockedfilesystem) OpenFile(path string, flag int, perm os.FileMode) (*
 	}
 	if strings.Contains(path, "does-not-exist") {
 		return nil, os.ErrNotExist
+	}
+	if strings.Contains(path, "sap-discovery-success") {
+		f, err := os.CreateTemp(os.TempDir(), "sap-discovery-success")
+		if err != nil {
+			return nil, err
+		}
+		return f, nil
+	}
+	if f, err := os.OpenFile(os.DevNull, os.O_RDWR, 0); err == nil {
+		return f, nil
 	}
 	return &os.File{}, nil
 }
@@ -3122,9 +3134,9 @@ func TestCollectSapEvents(t *testing.T) {
 			destFilePathPrefix: "test",
 			cp:                 defaultCloudProperties,
 			fs: &fake.FileSystem{
-				MkDirErr:   []error{nil},
-				CreateResp: []*os.File{nil},
-				CreateErr:  []error{cmpopts.AnyError},
+				MkDirErr:     []error{nil},
+				OpenFileResp: []*os.File{nil},
+				OpenFileErr:  []error{cmpopts.AnyError},
 			},
 			exec:    successfulTimezoneExec,
 			wantErr: cmpopts.AnyError,
@@ -4457,7 +4469,156 @@ func TestSupportBundleHandlerRootBlocksShadowExfiltration(t *testing.T) {
 	if strings.Contains(msg, "Error while copying file: "+legitParamPath) {
 		t.Errorf("expected legitimate parameter file %s to succeed, got message:\n%s", legitParamPath, msg)
 	}
-	if headCalls[linuxConfigFilePath] != 1 {
-		t.Errorf("headCalls[%s] = %d, want 1 (agent config copy should not be downgraded to <sid>adm)", linuxConfigFilePath, headCalls[linuxConfigFilePath])
+	if headCalls[linuxConfigFilePath] != 0 {
+		t.Errorf("headCalls[%s] = %d, want 0 (agent config path in global.ini must be rejected so it cannot overwrite the sanitized config)", linuxConfigFilePath, headCalls[linuxConfigFilePath])
+	}
+	if isValidBackintParamPath(linuxConfigFilePath) {
+		t.Errorf("isValidBackintParamPath(%q) = true, want false", linuxConfigFilePath)
+	}
+}
+
+func TestCopySanitizedAgentConfig(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := path.Join(tmpDir, "configuration.json")
+	dst := path.Join(tmpDir, "bundle", "etc", "google-cloud-sap-agent", "configuration.json")
+
+	rawConfig := `{
+  "collection_configuration": {
+    "hana_metrics_config": {
+      "hana_db_user": "SYSTEM",
+      "hana_db_password": "secret-metrics-password"
+    },
+    "workload_validation_db_metrics_config": {
+      "hana_db_password": "secret-wlm-password"
+    }
+  },
+  "hana_monitoring_configuration": {
+    "hana_instances": [
+      {
+        "name": "sample",
+        "password": "secret-hm-password"
+      }
+    ]
+  }
+}`
+	if err := os.WriteFile(src, []byte(rawConfig), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", src, err)
+	}
+
+	if err := copySanitizedAgentConfig(src, dst, filesystem.Helper{}); err != nil {
+		t.Fatalf("copySanitizedAgentConfig(%q, %q) failed: %v", src, dst, err)
+	}
+
+	gotBytes, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", dst, err)
+	}
+	got := string(gotBytes)
+	for _, secret := range []string{"secret-metrics-password", "secret-wlm-password", "secret-hm-password"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("sanitized config unexpectedly contains %q:\n%s", secret, got)
+		}
+	}
+	if !strings.Contains(got, `"***"`) {
+		t.Errorf("sanitized config missing masked password placeholder:\n%s", got)
+	}
+	dirInfo, err := os.Stat(path.Dir(dst))
+	if err != nil {
+		t.Fatalf("os.Stat(%q) failed: %v", path.Dir(dst), err)
+	}
+	if gotPerm := dirInfo.Mode().Perm(); gotPerm != 0700 {
+		t.Errorf("os.Stat(%q).Mode().Perm() = %04o, want 0700", path.Dir(dst), gotPerm)
+	}
+	fileInfo, err := os.Stat(dst)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) failed: %v", dst, err)
+	}
+	if gotPerm := fileInfo.Mode().Perm(); gotPerm != 0600 {
+		t.Errorf("os.Stat(%q).Mode().Perm() = %04o, want 0600", dst, gotPerm)
+	}
+
+	// Malformed JSON must return an error and must not write raw contents.
+	badSrc := path.Join(tmpDir, "bad.json")
+	badDst := path.Join(tmpDir, "bundle", "bad.json")
+	if err := os.WriteFile(badSrc, []byte(`{"hana_db_password": "raw-unparsed-secret"`), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", badSrc, err)
+	}
+	if err := copySanitizedAgentConfig(badSrc, badDst, filesystem.Helper{}); err == nil {
+		t.Errorf("copySanitizedAgentConfig(%q, %q) = nil, want malformed JSON error", badSrc, badDst)
+	}
+	if _, err := os.Stat(badDst); !os.IsNotExist(err) {
+		t.Errorf("malformed config wrote %q, want no file written", badDst)
+	}
+
+	// Empty configuration file must return an error and not write {}.
+	emptySrc := path.Join(tmpDir, "empty.json")
+	emptyDst := path.Join(tmpDir, "bundle", "empty.json")
+	if err := os.WriteFile(emptySrc, nil, 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", emptySrc, err)
+	}
+	if err := copySanitizedAgentConfig(emptySrc, emptyDst, filesystem.Helper{}); err == nil {
+		t.Errorf("copySanitizedAgentConfig(%q, %q) = nil, want empty JSON error", emptySrc, emptyDst)
+	}
+	if _, err := os.Stat(emptyDst); !os.IsNotExist(err) {
+		t.Errorf("empty config wrote %q, want no file written", emptyDst)
+	}
+}
+
+func TestDefaultBundleDir(t *testing.T) {
+	lookup := func(uid string) (*user.User, error) {
+		return &user.User{Uid: uid, HomeDir: "/home/sidadm"}, nil
+	}
+
+	if got := defaultBundleDir(func() int { return 0 }, lookup); got != destFilePathPrefix {
+		t.Errorf("defaultBundleDir(euid=0) = %q, want %q", got, destFilePathPrefix)
+	}
+
+	wantNonRoot := filepath.Join("/home/sidadm", ".local", "state", "google-cloud-sap-agent", "bundles") + "/"
+	if got := defaultBundleDir(func() int { return 1001 }, lookup); got != wantNonRoot {
+		t.Errorf("defaultBundleDir(euid=1001) = %q, want %q", got, wantNonRoot)
+	}
+}
+
+func TestZipSource_ExclusiveAndMode0600(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcDir := path.Join(tmpDir, "mybundle")
+	if err := os.MkdirAll(srcDir, 0700); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", srcDir, err)
+	}
+	sampleFile := path.Join(srcDir, "sample.txt")
+	if err := os.WriteFile(sampleFile, []byte("hello"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", sampleFile, err)
+	}
+
+	// Pre-existing temp zip must cause O_EXCL failure.
+	preExistingTemp := path.Join(tmpDir, "tmp-mybundle.zip")
+	if err := os.WriteFile(preExistingTemp, []byte("existing"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", preExistingTemp, err)
+	}
+	targetZip := path.Join(srcDir, "mybundle.zip")
+	if err := zipSource(srcDir, targetZip, filesystem.Helper{}, zipperHelper{}); err == nil {
+		t.Errorf("zipSource(%q, %q) = nil, want O_EXCL error", srcDir, targetZip)
+	}
+	if err := os.Remove(preExistingTemp); err != nil {
+		t.Fatalf("os.Remove(%q) failed: %v", preExistingTemp, err)
+	}
+
+	if err := zipSource(srcDir, targetZip, filesystem.Helper{}, zipperHelper{}); err != nil {
+		t.Fatalf("zipSource(%q, %q) failed: %v", srcDir, targetZip, err)
+	}
+	fi, err := os.Stat(targetZip)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) failed: %v", targetZip, err)
+	}
+	if got := fi.Mode().Perm(); got != 0600 {
+		t.Errorf("os.Stat(%q).Mode().Perm() = %04o, want 0600", targetZip, got)
+	}
+	zr, err := zip.OpenReader(targetZip)
+	if err != nil {
+		t.Fatalf("zip.OpenReader(%q) failed: %v", targetZip, err)
+	}
+	defer zr.Close()
+	if len(zr.File) == 0 {
+		t.Errorf("zip archive %q contains no entries, want sample.txt", targetZip)
 	}
 }
