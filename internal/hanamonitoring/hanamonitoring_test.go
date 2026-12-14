@@ -765,9 +765,10 @@ func TestConnectToDatabases(t *testing.T) {
 				Config: &configpb.Configuration{
 					HanaMonitoringConfiguration: &configpb.HANAMonitoringConfiguration{
 						HanaInstances: []*configpb.HANAInstance{
-							&configpb.HANAInstance{User: "fakeUser1", Sid: "fakeSID", HdbuserstoreKey: "fakeKey"},
-							&configpb.HANAInstance{User: "fakeUser2", Sid: "fakeSID", HdbuserstoreKey: "fakeKey"},
-							&configpb.HANAInstance{User: "fakeUser3", Sid: "fakeSID", HdbuserstoreKey: "fakeKey"}},
+							{User: "fakeUser1", Sid: "HDB", HdbuserstoreKey: "fakeKey"},
+							{User: "fakeUser2", Sid: "HDB", HdbuserstoreKey: "fakeKey"},
+							{User: "fakeUser3", Sid: "HDB", HdbuserstoreKey: "fakeKey"},
+						},
 					},
 				},
 			},

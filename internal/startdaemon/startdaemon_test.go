@@ -68,3 +68,52 @@ func TestEnsureOTELogDir(t *testing.T) {
 		}
 	}
 }
+
+func TestValidBetaServiceEndpointOverride(t *testing.T) {
+	tests := []struct {
+		name           string
+		universeDomain string
+		endpoint       string
+		wantOK         bool
+	}{
+		{
+			name:     "ValidGoogleAPIsBeta",
+			endpoint: "https://compute.googleapis.com/compute/beta/",
+			wantOK:   true,
+		},
+		{
+			name:           "ValidTPCBeta",
+			universeDomain: "apis-berlin-build0.goog",
+			endpoint:       "https://compute.apis-berlin-build0.goog/compute/beta/",
+			wantOK:         true,
+		},
+		{
+			name:     "NonBetaIgnored",
+			endpoint: "https://compute.googleapis.com/compute/v1/",
+			wantOK:   false,
+		},
+		{
+			name:     "ExternalBetaRejected",
+			endpoint: "https://attacker.example.com/compute/beta/",
+			wantOK:   false,
+		},
+		{
+			name:     "HTTPBetaRejected",
+			endpoint: "http://compute.googleapis.com/compute/beta/",
+			wantOK:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.universeDomain)
+			got, ok := validBetaServiceEndpointOverride(tc.endpoint)
+			if ok != tc.wantOK {
+				t.Errorf("validBetaServiceEndpointOverride(%q) ok = %v, want %v", tc.endpoint, ok, tc.wantOK)
+			}
+			if tc.wantOK && got != tc.endpoint {
+				t.Errorf("validBetaServiceEndpointOverride(%q) = %q, want %q", tc.endpoint, got, tc.endpoint)
+			}
+		})
+	}
+}

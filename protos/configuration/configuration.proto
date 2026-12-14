@@ -56,6 +56,9 @@ message ParameterManagerConfig {
   string location = 2;
   string parameter_name = 3;
   string parameter_version = 4;
+  // Local opt-in to allow custom (non-default) HANA monitoring SQL queries
+  // loaded from Parameter Manager. Defaults to false.
+  bool allow_remote_custom_queries = 5;
 }
 
 message CollectionConfiguration {

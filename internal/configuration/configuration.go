@@ -22,6 +22,7 @@ import (
 	_ "embed" // Enable file embedding, see also http://go/go-embed.
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -140,6 +141,38 @@ func Write(config *cpb.Configuration, path string, write WriteConfigFile) error 
 	return write(path, content, 0644)
 }
 
+func sanitizeRemotePMConfig(remoteConfig *cpb.Configuration, allowRemoteCustomQueries bool) {
+	// Never allow a remote Parameter Manager payload to override local
+	// ParameterManagerConfig settings (such as allow_remote_custom_queries or
+	// parameter_version).
+	remoteConfig.ParameterManagerConfig = nil
+
+	if remoteConfig.GetServiceEndpointOverride() != "" {
+		log.Logger.Warn("Ignoring service_endpoint_override from Parameter Manager payload")
+		remoteConfig.ServiceEndpointOverride = ""
+	}
+	if cc := remoteConfig.GetCollectionConfiguration(); cc.GetDataWarehouseEndpoint() != "" {
+		log.Logger.Warn("Ignoring data_warehouse_endpoint from Parameter Manager payload")
+		cc.DataWarehouseEndpoint = ""
+	}
+	if hm := remoteConfig.GetHanaMonitoringConfiguration(); hm != nil && !allowRemoteCustomQueries {
+		var kept []*cpb.Query
+		var dropped []string
+		for _, q := range hm.GetQueries() {
+			if strings.HasPrefix(q.GetName(), "default_") {
+				q.Sql = ""
+				kept = append(kept, q)
+				continue
+			}
+			dropped = append(dropped, q.GetName())
+		}
+		if len(dropped) > 0 {
+			log.Logger.Warnw("Ignoring custom HANA monitoring queries from Parameter Manager because allow_remote_custom_queries is not enabled locally", "droppedQueries", dropped)
+		}
+		hm.Queries = kept
+	}
+}
+
 func mergePMConfig(ctx context.Context, pmClient *parametermanager.Client, config *cpb.Configuration) (*cpb.Configuration, string, error) {
 	pmConfig := config.GetParameterManagerConfig()
 	log.Logger.Info("Parameter manager config found, attempting to fetch remote config")
@@ -151,6 +184,7 @@ func mergePMConfig(ctx context.Context, pmClient *parametermanager.Client, confi
 	if err := protojson.Unmarshal([]byte(resource.Data), remoteConfig); err != nil {
 		return nil, "", err
 	}
+	sanitizeRemotePMConfig(remoteConfig, pmConfig.GetAllowRemoteCustomQueries())
 	proto.Merge(remoteConfig, config)
 	log.Logger.Info("Configuration successfully merged with Parameter Manager payload")
 	return remoteConfig, resource.Version, nil
@@ -256,6 +290,75 @@ func ApplyDefaults(configFromFile *cpb.Configuration, cloudProps *iipb.CloudProp
 // Default Universe.
 func DefaultDataWarehouseEndpoint() string {
 	return metadataserver.ServiceEndpoint("workloadmanager-datawarehouse") + "/"
+}
+
+// redactEndpoint returns a log-safe representation of u with userinfo, query
+// parameters, and fragments removed.
+func redactEndpoint(u *url.URL) string {
+	redacted := *u
+	redacted.User = nil
+	redacted.RawQuery = ""
+	redacted.ForceQuery = false
+	redacted.Fragment = ""
+	redacted.RawFragment = ""
+	return redacted.String()
+}
+
+// ValidateServiceEndpoint verifies that an API endpoint override uses HTTPS,
+// has no userinfo, query parameters, fragments, or non-443 port, and targets a
+// subdomain of the active universe domain (e.g., *.googleapis.com in GDU).
+func ValidateServiceEndpoint(endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("invalid endpoint URL")
+	}
+	if u.Opaque != "" {
+		return fmt.Errorf("endpoint must not be opaque")
+	}
+	redacted := redactEndpoint(u)
+	if u.Scheme != "https" {
+		return fmt.Errorf("endpoint %q must use https scheme", redacted)
+	}
+	if u.User != nil {
+		return fmt.Errorf("endpoint %q must not contain userinfo", redacted)
+	}
+	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("endpoint %q must not contain query parameters or fragments", redacted)
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return fmt.Errorf("endpoint %q uses unsupported port %q", redacted, port)
+	}
+	host := strings.ToLower(u.Hostname())
+	if !isValidHostname(host) {
+		return fmt.Errorf("endpoint %q has invalid hostname %q", redacted, host)
+	}
+	lowerHostPort := strings.ToLower(u.Host)
+	if lowerHostPort != host && lowerHostPort != host+":443" {
+		return fmt.Errorf("endpoint %q has malformed host authority %q", redacted, u.Host)
+	}
+	domain := strings.ToLower(strings.TrimSuffix(metadataserver.UniverseDomain(), "."))
+	if !isValidHostname(domain) || !strings.HasSuffix(host, "."+domain) {
+		return fmt.Errorf("endpoint host %q is not a subdomain of universe domain %q", host, domain)
+	}
+	return nil
+}
+
+func isValidHostname(host string) bool {
+	if host == "" || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func applyDefaultCollectionConfiguration(configFromFile *cpb.CollectionConfiguration) *cpb.CollectionConfiguration {

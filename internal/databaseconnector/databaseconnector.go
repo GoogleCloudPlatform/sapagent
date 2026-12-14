@@ -38,6 +38,9 @@ var (
 	// authErrorCodes is a list of error codes that are related to authentication according to the
 	// SAP documentation found here: https://help.sap.com/docs/hana-cloud-database/sap-hana-cloud-sap-hana-database-sql-reference-guide/sql-error-codes
 	authErrorCodes = []int{10, 332, 414, 415, 416}
+
+	// sidRegex matches a valid SAP system ID: three alphanumeric characters starting with a letter.
+	sidRegex = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9]{2}$`)
 )
 
 type (
@@ -173,6 +176,9 @@ func NewGoDBHandle(ctx context.Context, p Params) (handle *DBHandle, err error) 
 func NewCMDDBHandle(p Params) (handle *DBHandle, err error) {
 	if p.SID == "" {
 		return nil, fmt.Errorf("sid not provided")
+	}
+	if !sidRegex.MatchString(p.SID) {
+		return nil, fmt.Errorf("invalid sid %q: must be 3 alphanumeric characters starting with a letter", p.SID)
 	}
 	if p.HDBUserKey == "" {
 		return nil, fmt.Errorf("hdb userstore Key not provided")

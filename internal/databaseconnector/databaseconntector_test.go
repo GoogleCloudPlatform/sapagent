@@ -163,9 +163,48 @@ func TestCreateDBHandle(t *testing.T) {
 			},
 		},
 		{
+			name: "HDBUserstoreKeyLowercaseAlnumSID",
+			p: Params{
+				HDBUserKey: "test-key",
+				SID:        "de1",
+			},
+		},
+		{
 			name: "HDBUserstoreKeyNoSID",
 			p: Params{
 				HDBUserKey: "test-key",
+			},
+			want: cmpopts.AnyError,
+		},
+		{
+			name: "HDBUserstoreKeyInvalidSIDTooLong",
+			p: Params{
+				HDBUserKey: "test-key",
+				SID:        "root",
+			},
+			want: cmpopts.AnyError,
+		},
+		{
+			name: "HDBUserstoreKeyInvalidSIDFlagInjection",
+			p: Params{
+				HDBUserKey: "test-key",
+				SID:        "-u",
+			},
+			want: cmpopts.AnyError,
+		},
+		{
+			name: "HDBUserstoreKeyInvalidSIDLeadingDigit",
+			p: Params{
+				HDBUserKey: "test-key",
+				SID:        "1DB",
+			},
+			want: cmpopts.AnyError,
+		},
+		{
+			name: "HDBUserstoreKeyInvalidSIDWhitespace",
+			p: Params{
+				HDBUserKey: "test-key",
+				SID:        "HDB -c",
 			},
 			want: cmpopts.AnyError,
 		},
@@ -188,10 +227,13 @@ func TestCreateDBHandle(t *testing.T) {
 }
 
 func TestQueryValid(t *testing.T) {
-	testCMDDBHandle, _ := NewCMDDBHandle(Params{
-		SID:        "testSID",
+	testCMDDBHandle, err := NewCMDDBHandle(Params{
+		SID:        "TST",
 		HDBUserKey: "testHDBUserKey",
 	})
+	if err != nil {
+		t.Fatalf("NewCMDDBHandle() unexpected error: %v", err)
+	}
 	testQueryOut := `1,"test2"
 3,"test4"
 5,"test6"
@@ -225,10 +267,13 @@ func TestQueryValid(t *testing.T) {
 }
 
 func TestQueryInvalid(t *testing.T) {
-	testCMDDBHandle, _ := NewCMDDBHandle(Params{
-		SID:        "testSID",
+	testCMDDBHandle, err := NewCMDDBHandle(Params{
+		SID:        "TST",
 		HDBUserKey: "testHDBUserKey",
 	})
+	if err != nil {
+		t.Fatalf("NewCMDDBHandle() unexpected error: %v", err)
+	}
 
 	testQuery := "TEST INVALID QUERY"
 	fakeExec := func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
@@ -548,10 +593,13 @@ func TestIsAuthError(t *testing.T) {
 }
 
 func TestQueryExecutionError(t *testing.T) {
-	testCMDDBHandle, _ := NewCMDDBHandle(Params{
-		SID:        "testSID",
+	testCMDDBHandle, err := NewCMDDBHandle(Params{
+		SID:        "TST",
 		HDBUserKey: "testHDBUserKey",
 	})
+	if err != nil {
+		t.Fatalf("NewCMDDBHandle() unexpected error: %v", err)
+	}
 
 	testQuery := "TEST EXECUTION ERROR QUERY"
 	expectedError := errors.New("execution failed")

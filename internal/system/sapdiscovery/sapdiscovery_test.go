@@ -541,7 +541,10 @@ func TestReadReplicationConfig(t *testing.T) {
 		},
 		wantErr: nil,
 	}, {
-		name: "EmptySiteName",
+		name:       "EmptySiteName",
+		user:       "hdbadm",
+		sid:        "HDB",
+		instanceID: "00",
 		fakeExec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
 			return commandlineexecutor.Result{
 				StdOut: "site name:",
@@ -551,7 +554,10 @@ func TestReadReplicationConfig(t *testing.T) {
 		wantMode:            0,
 		wantHAMembers:       nil,
 	}, {
-		name: "NoHostMap",
+		name:       "NoHostMap",
+		user:       "hdbadm",
+		sid:        "HDB",
+		instanceID: "00",
 		fakeExec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
 			return commandlineexecutor.Result{
 				StdOut: "site name: gce-1",
@@ -562,7 +568,10 @@ func TestReadReplicationConfig(t *testing.T) {
 		wantHAMembers:       nil,
 		wantErr:             cmpopts.AnyError,
 	}, {
-		name: "NoReplicationMode",
+		name:       "NoReplicationMode",
+		user:       "hdbadm",
+		sid:        "HDB",
+		instanceID: "00",
 		fakeExec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
 			return commandlineexecutor.Result{
 				StdOut: `site name: gce-1
@@ -691,7 +700,7 @@ func TestReadReplicationConfig(t *testing.T) {
 		sid:        "HDB",
 		instanceID: "00",
 		fakeExec: func(_ context.Context, p commandlineexecutor.Params) commandlineexecutor.Result {
-			if strings.Contains(p.ArgsToSplit, "systemReplicationStatus.py") {
+			if strings.Contains(strings.Join(p.Args, " "), "systemReplicationStatus.py") {
 				return commandlineexecutor.Result{ExitCode: 10}
 			} else {
 				return commandlineexecutor.Result{
@@ -826,6 +835,26 @@ func TestReadReplicationConfig(t *testing.T) {
 			}},
 		},
 		wantErr: nil,
+	}, {
+		name:       "InvalidSID",
+		user:       "root",
+		sid:        "HDB -u root",
+		instanceID: "00",
+		fakeExec: func(_ context.Context, p commandlineexecutor.Params) commandlineexecutor.Result {
+			t.Errorf("exec(%+v) called unexpectedly for invalid sid %q", p, "HDB -u root")
+			return commandlineexecutor.Result{}
+		},
+		wantErr: cmpopts.AnyError,
+	}, {
+		name:       "InvalidInstanceID",
+		user:       "hdbadm",
+		sid:        "HDB",
+		instanceID: "../evil",
+		fakeExec: func(_ context.Context, p commandlineexecutor.Params) commandlineexecutor.Result {
+			t.Errorf("exec(%+v) called unexpectedly for invalid instanceID %q", p, "../evil")
+			return commandlineexecutor.Result{}
+		},
+		wantErr: cmpopts.AnyError,
 	}}
 
 	for _, test := range tests {

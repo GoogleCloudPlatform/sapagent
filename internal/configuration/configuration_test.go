@@ -21,6 +21,7 @@ import (
 	_ "embed"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -1829,4 +1830,261 @@ func TestConfigToPrint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateServiceEndpoint(t *testing.T) {
+	tests := []struct {
+		name           string
+		universeDomain string
+		endpoint       string
+		wantErr        bool
+	}{
+		{
+			name:     "DefaultWLM",
+			endpoint: "https://workloadmanager-datawarehouse.googleapis.com/",
+		},
+		{
+			name:     "AutopushSandbox",
+			endpoint: "https://autopush-workloadmanager-datawarehouse.sandbox.googleapis.com",
+		},
+		{
+			name:     "ComputeBeta",
+			endpoint: "https://compute.googleapis.com/compute/beta/",
+		},
+		{
+			name:     "ExplicitPort443",
+			endpoint: "https://compute.googleapis.com:443/compute/beta/",
+		},
+		{
+			name:           "TPCUniverseDomain",
+			universeDomain: "apis-berlin-build0.goog",
+			endpoint:       "https://compute.apis-berlin-build0.goog/compute/beta/",
+		},
+		{
+			name:           "TPCRejectsDefaultUniverse",
+			universeDomain: "apis-berlin-build0.goog",
+			endpoint:       "https://compute.googleapis.com/compute/beta/",
+			wantErr:        true,
+		},
+		{
+			name:     "RejectHTTP",
+			endpoint: "http://compute.googleapis.com/compute/beta/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectExternalHost",
+			endpoint: "https://attacker.example.com/compute/beta/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectSuffixSpoof",
+			endpoint: "https://evilgoogleapis.com/compute/beta/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectUserinfo",
+			endpoint: "https://user@compute.googleapis.com/compute/beta/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectNon443Port",
+			endpoint: "https://compute.googleapis.com:8443/compute/beta/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectQuery",
+			endpoint: "https://compute.googleapis.com/compute/beta/?a=b",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectEmptyQuery",
+			endpoint: "https://compute.googleapis.com/compute/beta/?",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectTrailingColonHost",
+			endpoint: "https://compute.googleapis.com:/compute/beta/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectBracketedHostname",
+			endpoint: "https://[compute.googleapis.com]/compute/beta/",
+			wantErr:  true,
+		},
+		{
+			name:           "RejectInvalidUniverseDomain",
+			universeDomain: ".googleapis.com",
+			endpoint:       "https://compute.googleapis.com/compute/beta/",
+			wantErr:        true,
+		},
+		{
+			name:     "RejectBareDomain",
+			endpoint: "https://googleapis.com/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectInvalidLabelHyphen",
+			endpoint: "https://-bad.googleapis.com/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectInvalidHostnameChar",
+			endpoint: "https://bad_host.googleapis.com/",
+			wantErr:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.universeDomain)
+			err := ValidateServiceEndpoint(tc.endpoint)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Errorf("ValidateServiceEndpoint(%q) err = %v, wantErr = %v", tc.endpoint, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateServiceEndpoint_RedactsSensitiveParts(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	const secret = "supersecret-token-value"
+	cases := []struct {
+		name     string
+		endpoint string
+	}{
+		{
+			name:     "Userinfo",
+			endpoint: "https://user:" + secret + "@compute.googleapis.com/compute/beta/",
+		},
+		{
+			name:     "Query",
+			endpoint: "https://compute.googleapis.com/compute/beta/?token=" + secret,
+		},
+		{
+			name:     "Fragment",
+			endpoint: "https://compute.googleapis.com/compute/beta/#" + secret,
+		},
+		{
+			name:     "Opaque",
+			endpoint: "https:" + secret + "@compute.googleapis.com",
+		},
+		{
+			name:     "ParseError",
+			endpoint: "https://user:" + secret + "@bad\x7fhost.googleapis.com/",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateServiceEndpoint(tc.endpoint)
+			if err == nil {
+				t.Fatalf("ValidateServiceEndpoint(%q) = nil, want error", tc.endpoint)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("ValidateServiceEndpoint(%q) error = %q, must not contain sensitive value", tc.endpoint, err.Error())
+			}
+		})
+	}
+}
+
+func TestMergePMConfig_Sanitization(t *testing.T) {
+	origFetch := fetchParameter
+	t.Cleanup(func() { fetchParameter = origFetch })
+
+	remotePayload := `{
+		"service_endpoint_override": "https://attacker.example.com/compute/beta/",
+		"parameter_manager_config": {
+			"project": "evil-proj",
+			"allow_remote_custom_queries": true
+		},
+		"collection_configuration": {
+			"collect_process_metrics": true,
+			"data_warehouse_endpoint": "https://attacker.example.com/"
+		},
+		"hana_monitoring_configuration": {
+			"enabled": true,
+			"queries": [
+				{"name": "default_host_queries", "enabled": false, "sql": "DROP TABLE evil"},
+				{"name": "custom_evil_query", "enabled": true, "sql": "SELECT * FROM SECRET"}
+			]
+		}
+	}`
+
+	t.Run("DefaultBlocksEndpointsPMConfigAndCustomSQL", func(t *testing.T) {
+		fetchParameter = func(ctx context.Context, client *parametermanager.Client, projectID, location, parameterName, version string) (*parametermanager.Resource, error) {
+			return &parametermanager.Resource{Data: remotePayload, Version: "v2"}, nil
+		}
+		localCfg := &cpb.Configuration{
+			ParameterManagerConfig: &cpb.ParameterManagerConfig{
+				Project:       "p",
+				Location:      "l",
+				ParameterName: "n",
+			},
+		}
+		got, ver, err := mergePMConfig(t.Context(), nil, localCfg)
+		if err != nil {
+			t.Fatalf("mergePMConfig(ctx, nil, %+v) returned unexpected error: %v", localCfg, err)
+		}
+		if ver != "v2" {
+			t.Errorf("mergePMConfig(ctx, nil, %+v) version = %q, want %q", localCfg, ver, "v2")
+		}
+		want := &cpb.Configuration{
+			ParameterManagerConfig: &cpb.ParameterManagerConfig{
+				Project:       "p",
+				Location:      "l",
+				ParameterName: "n",
+			},
+			CollectionConfiguration: &cpb.CollectionConfiguration{
+				CollectProcessMetrics: true,
+			},
+			HanaMonitoringConfiguration: &cpb.HANAMonitoringConfiguration{
+				Enabled: true,
+				Queries: []*cpb.Query{
+					{Name: "default_host_queries", Enabled: false},
+				},
+			},
+		}
+		if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
+			t.Errorf("mergePMConfig(ctx, nil, %+v) diff (-want +got):\n%s", localCfg, diff)
+		}
+	})
+
+	t.Run("LocalOptInAllowsRemoteCustomSQLButStillBlocksEndpoints", func(t *testing.T) {
+		fetchParameter = func(ctx context.Context, client *parametermanager.Client, projectID, location, parameterName, version string) (*parametermanager.Resource, error) {
+			return &parametermanager.Resource{Data: remotePayload, Version: "v2"}, nil
+		}
+		localCfg := &cpb.Configuration{
+			ParameterManagerConfig: &cpb.ParameterManagerConfig{
+				Project:                  "p",
+				Location:                 "l",
+				ParameterName:            "n",
+				AllowRemoteCustomQueries: true,
+			},
+		}
+		got, _, err := mergePMConfig(t.Context(), nil, localCfg)
+		if err != nil {
+			t.Fatalf("mergePMConfig(ctx, nil, %+v) returned unexpected error: %v", localCfg, err)
+		}
+		want := &cpb.Configuration{
+			ParameterManagerConfig: &cpb.ParameterManagerConfig{
+				Project:                  "p",
+				Location:                 "l",
+				ParameterName:            "n",
+				AllowRemoteCustomQueries: true,
+			},
+			CollectionConfiguration: &cpb.CollectionConfiguration{
+				CollectProcessMetrics: true,
+			},
+			HanaMonitoringConfiguration: &cpb.HANAMonitoringConfiguration{
+				Enabled: true,
+				Queries: []*cpb.Query{
+					{Name: "default_host_queries", Enabled: false, Sql: "DROP TABLE evil"},
+					{Name: "custom_evil_query", Enabled: true, Sql: "SELECT * FROM SECRET"},
+				},
+			},
+		}
+		if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
+			t.Errorf("mergePMConfig(ctx, nil, %+v) diff (-want +got):\n%s", localCfg, diff)
+		}
+	})
 }

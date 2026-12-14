@@ -1406,17 +1406,43 @@ func (d *SapDiscovery) discoverHANAVersion(ctx context.Context, app *sappb.SAPIn
 	return version, s, nil
 }
 
-func (d *SapDiscovery) readAndUnmarshalJson(ctx context.Context, filepath string) (map[string]any, error) {
-	file, err := d.FileSystem.ReadFile(filepath)
+const maxTopologyFileBytes = 10 << 20 // 10 MiB
+
+func isSafePathComponent(s string) bool {
+	return s != "." && s != ".." && !strings.ContainsAny(s, "/\\\x00")
+}
+
+func isRealFileSystem(fs filesystem.FileSystem) bool {
+	if fs == nil {
+		return true
+	}
+	switch fs.(type) {
+	case filesystem.Helper, *filesystem.Helper:
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *SapDiscovery) readAndUnmarshalJson(ctx context.Context, filePath string) (map[string]any, error) {
+	var (
+		file []byte
+		err  error
+	)
+	if isRealFileSystem(d.FileSystem) {
+		file, err = readRegularFileNoFollow(filePath, maxTopologyFileBytes)
+	} else {
+		file, err = d.FileSystem.ReadFile(filePath)
+	}
 	if err != nil {
-		log.CtxLogger(ctx).Infow("Error reading file", "filepath", filepath, "error", err)
+		log.CtxLogger(ctx).Infow("Error reading file", "filepath", filePath, "error", err)
 		return nil, err
 	}
 
 	data := map[string]any{}
 	err = json.Unmarshal(file, &data)
 	if err != nil {
-		log.CtxLogger(ctx).Infow("Error unmarshalling file", "filepath", filepath, "error", err, "contents", string(file))
+		log.CtxLogger(ctx).Infow("Error unmarshalling file", "filepath", filePath, "error", err)
 		return nil, err
 	}
 
@@ -1430,6 +1456,9 @@ func (d *SapDiscovery) discoverHANATenantDBs(ctx context.Context, app *sappb.SAP
 	log.CtxLogger(ctx).Debugw("Entered discoverHANATenantDBs")
 	instanceID := app.GetInstanceId()
 	sidUpper := strings.ToUpper(app.Sapsid)
+	if !isSafePathComponent(sidUpper) || !isSafePathComponent(instanceID) || !isSafePathComponent(dbHost) {
+		return nil, fmt.Errorf("invalid HANA topology path component: sid=%q instanceID=%q dbHost=%q", sidUpper, instanceID, dbHost)
+	}
 	topologyPath := fmt.Sprintf("/hana/shared/%s/%s/%s/trace/nameserver_topology_%s.json", sidUpper, instanceID, dbHost, dbHost)
 	log.CtxLogger(ctx).Debugw("hdb topology file", "filepath", topologyPath)
 	data, err := d.readAndUnmarshalJson(ctx, topologyPath)

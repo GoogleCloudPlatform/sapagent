@@ -84,6 +84,8 @@ var (
 	siteMapPattern = regexp.MustCompile(`((\s+\|)*)(---)?([a-zA-Z0-9_\-]+)\s\([^\)]+\)`)
 	depthPattern   = regexp.MustCompile(`\s+\|`)
 	modePattern    = regexp.MustCompile(`mode: (primary|syncmem|async|sync)\n`)
+	sidPattern     = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9]{2}$`)
+	instIDPattern  = regexp.MustCompile(`^[a-zA-Z0-9]+$`)
 )
 
 type (
@@ -201,22 +203,28 @@ func HANAReplicationConfig(ctx context.Context, user, sid, instID string, sapSys
 
 // readReplicationConfig is a testable version of HANAReplicationConfig.
 func readReplicationConfig(ctx context.Context, user, sid, instID string, exec commandlineexecutor.Execute, sapSystemInterface system.SapSystemDiscoveryInterface) (mode int, exitStatus int64, replicationSites *sapb.HANAReplicaSite, err error) {
-	cmd := "sudo"
-	args := "" +
-		fmt.Sprintf("-i -u %sadm /usr/sap/%s/%s/HDBSettings.sh ", strings.ToLower(sid), sid, instID) +
-		fmt.Sprintf(" /usr/sap/%s/%s/exe/python_support/systemReplicationStatus.py --sapcontrol=1", sid, instID)
+	if !sidPattern.MatchString(sid) {
+		return 0, 0, nil, fmt.Errorf("invalid sid %q", sid)
+	}
+	if !instIDPattern.MatchString(instID) {
+		return 0, 0, nil, fmt.Errorf("invalid instance ID %q", instID)
+	}
+	sidAdm := fmt.Sprintf("%sadm", strings.ToLower(sid))
 	result := exec(ctx, commandlineexecutor.Params{
-		Executable:  cmd,
-		ArgsToSplit: args,
+		Executable: "sudo",
+		Args: []string{
+			"-i", "-u", sidAdm,
+			fmt.Sprintf("/usr/sap/%s/%s/HDBSettings.sh", sid, instID),
+			fmt.Sprintf("/usr/sap/%s/%s/exe/python_support/systemReplicationStatus.py", sid, instID),
+			"--sapcontrol=1",
+		},
 	})
 	exitStatus = int64(result.ExitCode)
 	log.CtxLogger(ctx).Debugw("systemReplicationStatus.py returned", "result", result)
 
-	cmd = "sudo"
-	args = fmt.Sprintf("-i -u %sadm hdbnsutil -sr_state", strings.ToLower(sid))
 	result = exec(ctx, commandlineexecutor.Params{
-		Executable:  cmd,
-		ArgsToSplit: args,
+		Executable: "sudo",
+		Args:       []string{"-i", "-u", sidAdm, "hdbnsutil", "-sr_state"},
 	})
 	log.CtxLogger(ctx).Debugw("Tool hdbnsutil returned", "exitstatus", exitStatus)
 

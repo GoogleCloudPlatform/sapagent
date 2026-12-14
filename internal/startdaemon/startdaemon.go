@@ -309,7 +309,15 @@ func (d *Daemon) startServices(ctx context.Context, cancel context.CancelFunc, g
 		return
 	}
 
-	wlmService, err := wlm.NewWLMClient(ctx, d.config.GetCollectionConfiguration().GetDataWarehouseEndpoint())
+	wlmEndpoint := d.config.GetCollectionConfiguration().GetDataWarehouseEndpoint()
+	if wlmEndpoint != "" {
+		if err := configuration.ValidateServiceEndpoint(wlmEndpoint); err != nil {
+			log.Logger.Errorw("Invalid data_warehouse_endpoint in configuration", "error", err)
+			usagemetrics.Error(usagemetrics.WLMServiceCreateFailure)
+			return
+		}
+	}
+	wlmService, err := wlm.NewWLMClient(ctx, wlmEndpoint)
 	if err != nil {
 		log.Logger.Errorw("Error creating WLM Client", "error", err)
 		usagemetrics.Error(usagemetrics.WLMServiceCreateFailure)
@@ -345,17 +353,17 @@ func (d *Daemon) startServices(ctx context.Context, cancel context.CancelFunc, g
 	}
 
 	gceBetaService := &gcebeta.GCEBeta{}
-	if strings.Contains(d.config.GetServiceEndpointOverride(), "beta") {
+	if endpoint, ok := validBetaServiceEndpointOverride(d.config.GetServiceEndpointOverride()); ok {
 		gceBetaService, err = gcebeta.NewGCEClient(ctx)
 		if err != nil {
 			log.Logger.Errorw("Failed to create GCE beta service", "error", err)
 			usagemetrics.Error(usagemetrics.GCEServiceCreateFailure)
 			return
 		}
-		log.Logger.Infow("Service endpoint override", "endpoint", d.config.GetServiceEndpointOverride())
-		gceService.OverrideComputeBasePath(d.config.GetServiceEndpointOverride())
+		log.Logger.Infow("Service endpoint override", "endpoint", endpoint)
+		gceService.OverrideComputeBasePath(endpoint)
 		if gceBetaService != nil {
-			gceBetaService.OverrideComputeBasePath(d.config.GetServiceEndpointOverride())
+			gceBetaService.OverrideComputeBasePath(endpoint)
 		}
 	}
 	ppr := &instanceinfo.PhysicalPathReader{OS: goos}
@@ -701,6 +709,19 @@ func (d *Daemon) startConfigPollerRoutine(cancel context.CancelFunc) {
 	configPollerCtx := log.SetCtx(context.Background(), "context", "ConfigPoller")
 	usagemetrics.Action(usagemetrics.ConfigPollerStarted)
 	pollConfigFileRoutine.StartRoutine(configPollerCtx)
+}
+
+// validBetaServiceEndpointOverride returns endpoint and true if endpoint
+// targets a beta service and passes universe-domain endpoint validation.
+func validBetaServiceEndpointOverride(endpoint string) (string, bool) {
+	if !strings.Contains(endpoint, "beta") {
+		return "", false
+	}
+	if err := configuration.ValidateServiceEndpoint(endpoint); err != nil {
+		log.Logger.Errorw("Ignoring invalid service_endpoint_override", "error", err)
+		return "", false
+	}
+	return endpoint, true
 }
 
 // Restart restarts the daemon services.
