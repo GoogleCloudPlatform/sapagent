@@ -525,7 +525,7 @@ func (c *Configure) writeFile(ctx context.Context, config *cpb.Configuration, pa
 		log.CtxLogger(ctx).Info("Config file data we're about to write: ", sanitizedBuf.String())
 	}
 
-	err = os.WriteFile(path, fileBuf.Bytes(), 0644)
+	err = configuration.WriteFileStrict(path, fileBuf.Bytes(), 0600)
 	if err != nil {
 		c.oteLogger.LogErrorToFileAndConsole(ctx, "Unable to write configuration.json", err)
 		return "Unable to write configuration.json", err

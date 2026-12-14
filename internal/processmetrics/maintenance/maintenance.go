@@ -33,6 +33,7 @@ import (
 	"strconv"
 
 	"github.com/cenkalti/backoff/v4"
+	"github.com/GoogleCloudPlatform/sapagent/internal/configuration"
 	"github.com/GoogleCloudPlatform/sapagent/internal/utils/protostruct"
 	"github.com/GoogleCloudPlatform/workloadagentplatform/sharedlibraries/cloudmonitoring"
 	"github.com/GoogleCloudPlatform/workloadagentplatform/sharedlibraries/log"
@@ -97,7 +98,7 @@ func (mmr ModeReader) Read(name string) ([]byte, error) {
 
 // Write is the implementation of FileWriter interface.
 func (mmw ModeWriter) Write(name string, data []byte, perm os.FileMode) error {
-	return os.WriteFile(name, data, perm)
+	return configuration.WriteFileStrict(name, data, perm)
 }
 
 // MakeDirs  is the implementation of FileWriter interface.
@@ -159,11 +160,11 @@ func UpdateMaintenanceMode(mntmode bool, sid string, fr FileReader, fw FileWrite
 	}
 	mntModeContent := &maintenanceModeJSON{SIDs: sidsUnderMaintenance}
 	marshalContent, _ := json.Marshal(mntModeContent)
-	if err := fw.MakeDirs(linuxDirPath, 0777); err != nil {
+	if err := fw.MakeDirs(linuxDirPath, 0755); err != nil {
 		log.Logger.Errorw("Error making directory", "directory", linuxDirPath, "error", err)
 		return nil, err
 	}
-	if err := fw.Write(filepath.Join(linuxDirPath, fileName), marshalContent, 0777); err != nil {
+	if err := fw.Write(filepath.Join(linuxDirPath, fileName), marshalContent, 0600); err != nil {
 		log.Logger.Errorw("Could not write maintenance.json file", log.Error(err))
 		return nil, err
 	}

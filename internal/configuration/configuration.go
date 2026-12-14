@@ -129,6 +129,56 @@ func Read(path string, read ReadConfigFile) (*cpb.Configuration, error) {
 	return config, err
 }
 
+// WriteFileStrict atomically writes content to path with perm via a temporary
+// file in the same directory and rename, refusing to overwrite symlinks and
+// replacing the target inode so any pre-existing permissive permissions or
+// open file descriptors are not preserved.
+func WriteFileStrict(path string, content []byte, perm os.FileMode) error {
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write configuration through symlink %q", path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	dir := filepath.Dir(path)
+	tmpFile, err := os.CreateTemp(dir, ".configuration-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if runtime.GOOS != "windows" {
+		if err := tmpFile.Chmod(perm); err != nil {
+			_ = tmpFile.Close()
+			return err
+		}
+	}
+	if _, err := tmpFile.Write(content); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 // Write writes the contents of a configuration proto to a file at the given path.
 func Write(config *cpb.Configuration, path string, write WriteConfigFile) error {
 	content, err := protojson.MarshalOptions{
@@ -136,9 +186,9 @@ func Write(config *cpb.Configuration, path string, write WriteConfigFile) error 
 		UseProtoNames: true,
 	}.Marshal(config)
 	if err != nil {
-		log.Logger.Errorw("Failed to marshal configuration proto to JSON", "error", err)
+		return fmt.Errorf("marshaling configuration proto to JSON: %v", err)
 	}
-	return write(path, content, 0644)
+	return write(path, content, 0600)
 }
 
 func sanitizeRemotePMConfig(remoteConfig *cpb.Configuration, allowRemoteCustomQueries bool) {
@@ -661,7 +711,7 @@ func EnsureConfigExists(stat StatFile, mkdirAll MkdirAll, write WriteConfigFile)
 	if err := mkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("failed to create configuration file directory %s: %w", dir, err)
 	}
-	if err := write(path, defaultConfigurationContent, 0644); err != nil {
+	if err := write(path, defaultConfigurationContent, 0600); err != nil {
 		return fmt.Errorf("failed to write default configuration to file %s: %w", path, err)
 	}
 

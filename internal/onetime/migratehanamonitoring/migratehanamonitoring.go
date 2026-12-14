@@ -87,7 +87,7 @@ func (m *MigrateHANAMonitoring) Execute(ctx context.Context, f *flag.FlagSet, ar
 // Run performs the functionality specified by the migratehanamonitoring subcommand.
 func (m *MigrateHANAMonitoring) Run(ctx context.Context, runOpts *onetime.RunOptions) subcommands.ExitStatus {
 	m.oteLogger = onetime.CreateOTELogger(runOpts.DaemonMode)
-	return m.migrationHandler(ctx, os.ReadFile, os.WriteFile)
+	return m.migrationHandler(ctx, os.ReadFile, configuration.WriteFileStrict)
 }
 
 // migrateHandler is responsible for reading the old configuration.yaml file, converting the old proto to
@@ -116,7 +116,7 @@ func (m *MigrateHANAMonitoring) migrationHandler(ctx context.Context, read confi
 	if err != nil {
 		return subcommands.ExitFailure
 	}
-	err = write(configuration.LinuxConfigPath, content, 0777)
+	err = write(configuration.LinuxConfigPath, content, 0600)
 	if err != nil {
 		m.oteLogger.LogErrorToFileAndConsole(ctx, "Could not write Agent for SAP Configuration file"+configuration.LinuxConfigPath, err)
 		return subcommands.ExitFailure

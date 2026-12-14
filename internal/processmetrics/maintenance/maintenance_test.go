@@ -19,6 +19,7 @@ package maintenance
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -48,6 +49,8 @@ type (
 	mockedFileWriter struct {
 		expectedErrForMakeDirs error
 		expectedErrForWrite    error
+		gotMakeDirsPerm        os.FileMode
+		gotWritePerm           os.FileMode
 	}
 
 	fakeTimeSeriesCreator struct {
@@ -68,11 +71,13 @@ func (mfr mockedFileReader) Read(name string) ([]byte, error) {
 	return mfr.expectedData, mfr.expectedErr
 }
 
-func (mfw mockedFileWriter) Write(name string, data []byte, perm os.FileMode) error {
+func (mfw *mockedFileWriter) Write(name string, data []byte, perm os.FileMode) error {
+	mfw.gotWritePerm = perm
 	return mfw.expectedErrForWrite
 }
 
-func (mfw mockedFileWriter) MakeDirs(path string, perm os.FileMode) error {
+func (mfw *mockedFileWriter) MakeDirs(path string, perm os.FileMode) error {
+	mfw.gotMakeDirsPerm = perm
 	return mfw.expectedErrForMakeDirs
 }
 
@@ -276,11 +281,51 @@ func TestUpdateMaintenanceMode(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got, gotErr := UpdateMaintenanceMode(test.mntMode, test.sid, test.fr, test.fw)
+			fw := test.fw
+			got, gotErr := UpdateMaintenanceMode(test.mntMode, test.sid, test.fr, &fw)
 			if !slices.Equal(got, test.want) || !cmp.Equal(gotErr, test.wantErr, cmpopts.EquateErrors()) {
 				t.Errorf("Got (%s,%s) != Want (%s,%s)", got, gotErr, test.want, test.wantErr)
 			}
+			if test.wantErr == nil {
+				if fw.gotMakeDirsPerm != 0755 {
+					t.Errorf("UpdateMaintenanceMode(%t, %q) MakeDirs perm = %#o, want 0755", test.mntMode, test.sid, fw.gotMakeDirsPerm)
+				}
+				if fw.gotWritePerm != 0600 {
+					t.Errorf("UpdateMaintenanceMode(%t, %q) Write perm = %#o, want 0600", test.mntMode, test.sid, fw.gotWritePerm)
+				}
+			}
 		})
+	}
+}
+
+func TestModeWriterWrite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "maintenance.json")
+	if err := os.WriteFile(path, []byte(`{"sids":[]}`), 0666); err != nil {
+		t.Fatalf("failed to seed file: %v", err)
+	}
+	if err := os.Chmod(path, 0666); err != nil {
+		t.Fatalf("failed to chmod seed file: %v", err)
+	}
+
+	var w ModeWriter
+	if err := w.Write(path, []byte(`{"sids":["DEH"]}`), 0600); err != nil {
+		t.Fatalf("ModeWriter.Write() unexpected error: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("os.Stat() error: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0600 {
+		t.Errorf("ModeWriter.Write(%q, ..., 0600) file perm = %#o, want 0600", path, got)
+	}
+
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatalf("os.Symlink() error: %v", err)
+	}
+	if err := w.Write(link, []byte(`{"sids":["DEH"]}`), 0600); err == nil {
+		t.Errorf("ModeWriter.Write(%q, ..., 0600) = nil, want error", link)
 	}
 }
 

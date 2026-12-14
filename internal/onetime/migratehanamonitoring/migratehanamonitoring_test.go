@@ -19,6 +19,7 @@ package migratehanamonitoring
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -266,7 +267,12 @@ func TestMigrationHandler(t *testing.T) {
 				}
 				return []byte(`{"provide_sap_host_agent_metrics": true, "cloud_properties": {"project_id": "config-project-id", "instance_id": "config-instance-id", "zone": "config-zone"}}`), nil
 			},
-			writeFile:      func(path string, data []byte, mode os.FileMode) error { return nil },
+			writeFile: func(path string, data []byte, mode os.FileMode) error {
+				if mode != 0600 {
+					return errors.New("expected mode 0600")
+				}
+				return nil
+			},
 			wantExitStatus: subcommands.ExitSuccess,
 		},
 	}

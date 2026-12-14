@@ -20,7 +20,10 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -94,9 +97,18 @@ func TestWrite(t *testing.T) {
 		t.Fatalf("Failed to create temp file: %v", err)
 	}
 	defer os.Remove(f.Name())
-	err = Write(config, f.Name(), os.WriteFile)
+	err = Write(config, f.Name(), WriteFileStrict)
 	if err != nil {
 		t.Fatalf("Write() got err: %v, want error: %t", err, false)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(f.Name())
+		if err != nil {
+			t.Fatalf("os.Stat(%q) failed: %v", f.Name(), err)
+		}
+		if gotPerm := fi.Mode().Perm(); gotPerm != 0600 {
+			t.Errorf("Write() file mode = %04o, want 0600", gotPerm)
+		}
 	}
 	contents, err := os.ReadFile(f.Name())
 	if err != nil {
@@ -1700,7 +1712,10 @@ func TestEnsureConfigExists(t *testing.T) {
 			mkdirAll: func(string, os.FileMode) error {
 				return nil
 			},
-			write: func(string, []byte, os.FileMode) error {
+			write: func(_ string, _ []byte, perm os.FileMode) error {
+				if perm != 0600 {
+					return fmt.Errorf("got perm %04o, want 0600", perm)
+				}
 				return nil
 			},
 			wantErr: nil,
@@ -2087,4 +2102,54 @@ func TestMergePMConfig_Sanitization(t *testing.T) {
 			t.Errorf("mergePMConfig(ctx, nil, %+v) diff (-want +got):\n%s", localCfg, diff)
 		}
 	})
+}
+
+func TestWriteFileStrict_TightensExistingPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permissions are not enforced on Windows")
+	}
+	p := filepath.Join(t.TempDir(), "configuration.json")
+	if err := os.WriteFile(p, []byte("old"), 0644); err != nil {
+		t.Fatalf("os.WriteFile() failed: %v", err)
+	}
+	if err := os.Chmod(p, 0644); err != nil {
+		t.Fatalf("os.Chmod() failed: %v", err)
+	}
+	if err := WriteFileStrict(p, []byte("new"), 0600); err != nil {
+		t.Fatalf("WriteFileStrict() failed: %v", err)
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatalf("os.Stat() failed: %v", err)
+	}
+	if got := fi.Mode().Perm(); got != 0600 {
+		t.Errorf("WriteFileStrict(%q, ..., 0600) file mode = %04o, want 0600", p, got)
+	}
+	content, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", p, err)
+	}
+	if string(content) != "new" {
+		t.Errorf("WriteFileStrict(%q, ...) content = %q, want %q", p, string(content), "new")
+	}
+
+	// Verify symlinks are rejected without modifying the target.
+	target := filepath.Join(t.TempDir(), "target.json")
+	if err := os.WriteFile(target, []byte("keep"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(target) failed: %v", err)
+	}
+	link := filepath.Join(t.TempDir(), "link.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("os.Symlink() failed: %v", err)
+	}
+	if err := WriteFileStrict(link, []byte("overwrite"), 0600); err == nil {
+		t.Errorf("WriteFileStrict(%q, ..., 0600) = nil, want error", link)
+	}
+	targetContent, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", target, err)
+	}
+	if string(targetContent) != "keep" {
+		t.Errorf("WriteFileStrict(%q, ...) modified symlink target %q = %q, want %q", link, target, string(targetContent), "keep")
+	}
 }

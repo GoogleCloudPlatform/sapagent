@@ -20,6 +20,7 @@ import (
 	"context"
 	"os"
 	"path"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -1383,6 +1384,15 @@ func TestWriteFile(t *testing.T) {
 
 			if diff := cmp.Diff(tc.wantFile, string(file)); diff != "" {
 				t.Errorf("writeFile(%v, %v) returned an unexpected diff (-want +got): %v", tc.config, tc.path, diff)
+			}
+			if runtime.GOOS != "windows" {
+				fi, err := os.Stat(tc.path)
+				if err != nil {
+					t.Fatalf("os.Stat(%v) returned unexpected error: %v", tc.path, err)
+				}
+				if got := fi.Mode().Perm(); got != 0600 {
+					t.Errorf("writeFile(%v) file mode = %04o, want 0600", tc.path, got)
+				}
 			}
 		})
 	}

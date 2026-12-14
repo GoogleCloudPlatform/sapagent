@@ -65,8 +65,8 @@ install -d %{buildroot}%{_bindir}
 install -d %{buildroot}%{systemd_prefix}/systemd/system
 install -d %{buildroot}%{_datadir}/google-cloud-sap-agent
 install -p -m 0755 %{_builddir}/sapagent-v%{version}/cmd/local/google_cloud_sap_agent %{buildroot}%{_bindir}
-install -p -m 0622 build/google-cloud-sap-agent.service %{buildroot}%{systemd_prefix}/systemd/system
-install -p -Dm 0644 build/configuration.json %{buildroot}%{_sysconfdir}/%{name}/configuration.json
+install -p -m 0644 build/google-cloud-sap-agent.service %{buildroot}%{systemd_prefix}/systemd/system
+install -p -Dm 0600 build/configuration.json %{buildroot}%{_sysconfdir}/%{name}/configuration.json
 
 %pre
 %service_add_pre google-cloud-sap-agent.service
@@ -76,6 +76,12 @@ install -p -Dm 0644 build/configuration.json %{buildroot}%{_sysconfdir}/%{name}/
 
 %post
 %service_add_post google-cloud-sap-agent.service
+for cfg in "%{_sysconfdir}/%{name}/configuration.json" "%{_sysconfdir}/%{name}/configuration.json.bak" "%{_sysconfdir}/%{name}/backup-of-hanamonitoring-configuration.yaml" "%{_sysconfdir}/%{name}/maintenance.json"; do
+  if [ -f "${cfg}" ] && [ ! -L "${cfg}" ]; then
+    chown root:root "${cfg}"
+    chmod 0600 "${cfg}"
+  fi
+done
 
 %postun
 %service_del_postun google-cloud-sap-agent.service
@@ -84,7 +90,7 @@ install -p -Dm 0644 build/configuration.json %{buildroot}%{_sysconfdir}/%{name}/
 %files
 %defattr(0644,root,root,0755)
 %dir %{_sysconfdir}/%{name}
-%config(noreplace) %attr(0644,root,root) %{_sysconfdir}/%{name}/configuration.json
+%config(noreplace) %attr(0600,root,root) %{_sysconfdir}/%{name}/configuration.json
 %license LICENSE
 %{_datadir}/google-cloud-sap-agent
 %attr(0755,root,root) %{_bindir}/*

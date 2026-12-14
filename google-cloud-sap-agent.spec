@@ -26,7 +26,7 @@ Obsoletes: google-sapnetweavermonitoring-agent
 %files
 %defattr(-,root,root)
 %attr(755,root,root) %{_bindir}/google_cloud_sap_agent
-%config(noreplace) %attr(0664,root,root) %{_confdir}/configuration.json
+%config(noreplace) %attr(0600,root,root) %{_confdir}/configuration.json
 %attr(0644,root,root) %{_servicedir}/%{name}.service
 %attr(0644,root,root) %{_docdir}/LICENSE
 %attr(0644,root,root) %{_docdir}/README.md
@@ -61,74 +61,112 @@ fi
 
 %post
 
-# v2 NetWeaver agent migrate configuration and remove
-if [ -d "/usr/sap/google-sapnetweavermonitoring-agent/" ]; then
-  # migrate
-  if [ -f "/usr/sap/google-sapnetweavermonitoring-agent/conf/configuration.yaml" ]; then
-    # create the config that we will append to
-    CONFIG="{"$'\n'
-    CONFIG="${CONFIG}  \"provide_sap_host_agent_metrics\": true,"$'\n'
-    CONFIG="${CONFIG}  \"log_level\": \"INFO\","$'\n'
-    # bare_metal
-    BARE_METAL=`grep bare_metal "/usr/sap/google-sapnetweavermonitoring-agent/conf/configuration.yaml" | cut -d' ' -f2 | xargs`
-    if [ "${BARE_METAL}" = "true" ]; then
-      CONFIG="${CONFIG}  \"bare_metal\": true,"$'\n'
-    fi
+# Run legacy v2 NetWeaver and HANA Monitoring Agent migrations only on fresh install ($1 == 1),
+# and only when the source directories and configuration files are root-owned, not group/world
+# writable, and not symlinks.
+is_safe_root_dir() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u' "$1")" = "0" ] && case "$(stat -c '%A' "$1")" in ?????-??-?) true ;; *) false ;; esac
+}
+is_safe_root_file() {
+  [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u' "$1")" = "0" ] && case "$(stat -c '%A' "$1")" in ?????-??-?) true ;; *) false ;; esac
+}
+extract_yaml_value() {
+  awk -v k="$1" '
+    $0 ~ "^[[:space:]]*" k "[[:space:]]*:" {
+      sub("^[[:space:]]*" k "[[:space:]]*:[[:space:]]*", "")
+      sub(/[[:space:]]*(#.*)?$/, "")
+      print
+      exit
+    }
+  ' "$2" | tr -d "\"'\r"
+}
 
-    # collect_workload_metrics
-    CONFIG="${CONFIG}  \"collection_configuration\": {"$'\n'
-    WLM=`grep collect_workload_metrics "/usr/sap/google-sapnetweavermonitoring-agent/conf/configuration.yaml" | cut -d' ' -f2 | xargs`
-    if [ "${WLM}" = "true" ]; then
-      CONFIG="${CONFIG}    \"collect_workload_validation_metrics\": true,"$'\n'
-    else
-      CONFIG="${CONFIG}    \"collect_workload_validation_metrics\": false,"$'\n'
-    fi
-    CONFIG="${CONFIG}    \"collect_process_metrics\": false"$'\n'"  }"
+if [ "${1:-0}" -eq 1 ]; then
+  # v2 NetWeaver agent migrate configuration and remove
+  V2_DIR="/usr/sap/google-sapnetweavermonitoring-agent"
+  V2_CONF_DIR="${V2_DIR}/conf"
+  V2_CONF="${V2_CONF_DIR}/configuration.yaml"
+  if is_safe_root_dir "${V2_DIR}"; then
+    # migrate
+    if is_safe_root_dir "${V2_CONF_DIR}" && is_safe_root_file "${V2_CONF}"; then
+      # create the config that we will append to
+      CONFIG="{"$'\n'
+      CONFIG="${CONFIG}  \"provide_sap_host_agent_metrics\": true,"$'\n'
+      CONFIG="${CONFIG}  \"log_level\": \"INFO\","$'\n'
+      # bare_metal
+      BARE_METAL=$(extract_yaml_value "bare_metal" "${V2_CONF}")
+      if [ "${BARE_METAL}" = "true" ]; then
+        CONFIG="${CONFIG}  \"bare_metal\": true,"$'\n'
+      fi
 
-    # project_id, zone, instance_id
-    PROJECT_ID=`grep project_id "/usr/sap/google-sapnetweavermonitoring-agent/conf/configuration.yaml" | cut -d' ' -f2 | xargs`
-    ZONE=`grep zone "/usr/sap/google-sapnetweavermonitoring-agent/conf/configuration.yaml" | cut -d' ' -f2 | xargs`
-    INSTANCE_ID=`grep instance_id "/usr/sap/google-sapnetweavermonitoring-agent/conf/configuration.yaml" | cut -d' ' -f2 | xargs`
-    if [ "${PROJECT_ID}" != "" ] || [ "${ZONE}" != "" ] || [ "${INSTANCE_ID}" != "" ]; then
-      CONFIG="${CONFIG},"$'\n'"  \"cloud_properties\": {"
-      COMMA="false"
-      if [ "${PROJECT_ID}" != "" ]; then
-        CONFIG="${CONFIG}"$'\n'"    \"project_id\": \"${PROJECT_ID}\""
-        COMMA="true"
+      # collect_workload_metrics
+      CONFIG="${CONFIG}  \"collection_configuration\": {"$'\n'
+      WLM=$(extract_yaml_value "collect_workload_metrics" "${V2_CONF}")
+      if [ "${WLM}" = "true" ]; then
+        CONFIG="${CONFIG}    \"collect_workload_validation_metrics\": true,"$'\n'
+      else
+        CONFIG="${CONFIG}    \"collect_workload_validation_metrics\": false,"$'\n'
       fi
-      if [ "${ZONE}" != "" ]; then
-        if [ "${COMMA}" = "true" ]; then
-          CONFIG="${CONFIG},"
+      CONFIG="${CONFIG}    \"collect_process_metrics\": false"$'\n'"  }"
+
+      # project_id, zone, instance_id (strictly validated before JSON interpolation)
+      PROJECT_ID=$(extract_yaml_value "project_id" "${V2_CONF}")
+      ZONE=$(extract_yaml_value "zone" "${V2_CONF}")
+      INSTANCE_ID=$(extract_yaml_value "instance_id" "${V2_CONF}")
+      printf '%s\n' "${PROJECT_ID}" | grep -Eq '^[a-zA-Z0-9._:-]+$' || PROJECT_ID=""
+      printf '%s\n' "${ZONE}" | grep -Eq '^[a-zA-Z0-9-]+$' || ZONE=""
+      printf '%s\n' "${INSTANCE_ID}" | grep -Eq '^[a-zA-Z0-9-]+$' || INSTANCE_ID=""
+      if [ "${PROJECT_ID}" != "" ] || [ "${ZONE}" != "" ] || [ "${INSTANCE_ID}" != "" ]; then
+        CONFIG="${CONFIG},"$'\n'"  \"cloud_properties\": {"
+        COMMA="false"
+        if [ "${PROJECT_ID}" != "" ]; then
+          CONFIG="${CONFIG}"$'\n'"    \"project_id\": \"${PROJECT_ID}\""
+          COMMA="true"
         fi
-        CONFIG="${CONFIG}"$'\n'"    \"zone\": \"${ZONE}\""
-        COMMA="true"
-      fi
-      if [ "${INSTANCE_ID}" != "" ]; then
-        if [ "${COMMA}" = "true" ]; then
-          CONFIG="${CONFIG},"
+        if [ "${ZONE}" != "" ]; then
+          if [ "${COMMA}" = "true" ]; then
+            CONFIG="${CONFIG},"
+          fi
+          CONFIG="${CONFIG}"$'\n'"    \"zone\": \"${ZONE}\""
+          COMMA="true"
         fi
-        CONFIG="${CONFIG}"$'\n'"    \"instance_id\": \"${INSTANCE_ID}\""
+        if [ "${INSTANCE_ID}" != "" ]; then
+          if [ "${COMMA}" = "true" ]; then
+            CONFIG="${CONFIG},"
+          fi
+          CONFIG="${CONFIG}"$'\n'"    \"instance_id\": \"${INSTANCE_ID}\""
+        fi
+        CONFIG="${CONFIG}"$'\n'"  }"
       fi
-      CONFIG="${CONFIG}"$'\n'"  }"
+      # finally close off the config
+      CONFIG="${CONFIG}"$'\n'"}"
+      # atomically move the migrated configuration into place with restricted permissions
+      if [ ! -L "%{_confdir}/configuration.json" ]; then
+        TMP_CFG=$(mktemp "%{_confdir}/.configuration.json.XXXXXX")
+        if [ -n "${TMP_CFG}" ]; then
+          chmod 0600 "${TMP_CFG}"
+          chown root:root "${TMP_CFG}"
+          printf '%s\n' "${CONFIG}" > "${TMP_CFG}"
+          mv -f "${TMP_CFG}" "%{_confdir}/configuration.json"
+        fi
+      fi
     fi
-    # finally close off the config
-    CONFIG="${CONFIG}"$'\n'"}"
-    # move the migrated configuration into place
-    echo "${CONFIG}" > %{_confdir}/configuration.json
+    # remove the v2 agent logs
+    rm -fr /var/log/google-sapnetweavermonitoring-agent*  > /dev/null 2>&1
   fi
-  # remove the v2 agent logs
-  rm -fr /var/log/google-sapnetweavermonitoring-agent*  > /dev/null 2>&1
-fi
 
-# migrate HANA Monitoring Agent and remove its contents
-if [ -d "/usr/sap/google-saphanamonitoring-agent/" ]; then
-  # migrate
-  if [ -f "/usr/sap/google-saphanamonitoring-agent/conf/configuration.yaml" ]; then
+  # migrate HANA Monitoring Agent and remove its contents
+  HMA_DIR="/usr/sap/google-saphanamonitoring-agent"
+  HMA_CONF_DIR="${HMA_DIR}/conf"
+  HMA_CONF="${HMA_CONF_DIR}/configuration.yaml"
+  if is_safe_root_dir "${HMA_DIR}" && is_safe_root_dir "${HMA_CONF_DIR}" && is_safe_root_file "${HMA_CONF}"; then
     # invoking the migration flow
     timeout 30 %{_bindir}/google_cloud_sap_agent migratehma;
     if [ $? -eq 0 ]; then
-      cp /usr/sap/google-saphanamonitoring-agent/conf/configuration.yaml %{_confdir}/backup-of-hanamonitoring-configuration.yaml
-      # migration successful, uninstall HANA Monitorig Agent and remove unwanted files
+      if [ ! -L "%{_confdir}/backup-of-hanamonitoring-configuration.yaml" ]; then
+        install -m 0600 -o root -g root "${HMA_CONF}" "%{_confdir}/backup-of-hanamonitoring-configuration.yaml"
+      fi
+      # migration successful, uninstall HANA Monitoring Agent and remove unwanted files
       # TODO: Explore how to remove the package in case of successful migration only.
       if `type "systemctl" > /dev/null 2>&1 && systemctl is-active --quiet google-saphanamonitoring-agent`; then
         systemctl stop google-saphanamonitoring-agent
@@ -147,11 +185,19 @@ if [ -d "/usr/sap/google-saphanamonitoring-agent/" ]; then
       rm -fr /usr/sap/google-saphanamonitoring-agent
       # if it's an init.d system
       rm -f /etc/init.d/google-saphanamonitoring-agent
-      # remove the HANA Monitorig Agent logs
+      # remove the HANA Monitoring Agent logs
       rm -fr /var/log/google-saphanamonitoring-agent*  > /dev/null 2>&1
     fi
   fi
 fi
+
+# Enforce 0600 root:root on configuration, backup, and maintenance files across fresh installs and upgrades.
+for cfg in "%{_confdir}/configuration.json" "%{_confdir}/configuration.json.bak" "%{_confdir}/backup-of-hanamonitoring-configuration.yaml" "%{_confdir}/maintenance.json"; do
+  if [ -f "${cfg}" ] && [ ! -L "${cfg}" ]; then
+    chown root:root "${cfg}"
+    chmod 0600 "${cfg}"
+  fi
+done
 
 # link the systemd service and reload the daemon
 # RHEL
