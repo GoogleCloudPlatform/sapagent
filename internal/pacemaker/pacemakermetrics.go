@@ -17,16 +17,20 @@ limitations under the License.
 package pacemaker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/oauth2/google"
 	"golang.org/x/oauth2"
@@ -38,6 +42,11 @@ import (
 
 	cpb "github.com/GoogleCloudPlatform/sapagent/protos/configuration"
 	wlmpb "github.com/GoogleCloudPlatform/sapagent/protos/wlmvalidation"
+)
+
+const (
+	apiAccessTimeout    = 30 * time.Second
+	maxAPIResponseBytes = 1 << 20
 )
 
 var (
@@ -72,7 +81,23 @@ type (
 		Exists                commandlineexecutor.Exists
 		DefaultTokenGetter    DefaultTokenGetter
 		JSONCredentialsGetter JSONCredentialsGetter
+		HTTPClient            *http.Client
 		OSVendorID            string
+	}
+
+	loggingResource struct {
+		Type string `json:"type"`
+	}
+
+	loggingEntry struct {
+		LogName     string          `json:"logName"`
+		Resource    loggingResource `json:"resource"`
+		TextPayload string          `json:"textPayload"`
+	}
+
+	loggingWriteRequest struct {
+		DryRun  bool           `json:"dryRun"`
+		Entries []loggingEntry `json:"entries"`
 	}
 )
 
@@ -287,7 +312,7 @@ func collectPacemakerValAndLabels(ctx context.Context, params Parameters) (float
 	pacemakerHanaTopology(labels, filterPrimitiveOpsByType(clonePrimitives, []string{"SAPHanaTopology"}))
 	setPacemakerHANATopologyCloneAttrs(labels, cloneResources)
 
-	setPacemakerAPIAccess(ctx, labels, projectID, bearerToken, params.Execute)
+	setPacemakerAPIAccess(ctx, labels, projectID, bearerToken, params.HTTPClient)
 	setPacemakerMaintenanceMode(ctx, labels, pacemakerDocument)
 	setPacemakerClusterHealthy(ctx, labels, params.Execute)
 
@@ -376,68 +401,88 @@ func setPacemakerHanaOperations(labels map[string]string, sapHanaOperations []Op
 
 // setPacemakerAPIAccess sets the pacemaker fence agent API access labels for the metric validation
 // collector.
-func setPacemakerAPIAccess(ctx context.Context, labels map[string]string, projectID string, bearerToken string, exec commandlineexecutor.Execute) {
-	fenceAgentComputeAPIAccess, err := checkAPIAccess(ctx, exec,
-		"-H",
-		fmt.Sprintf("Authorization: Bearer %s ", bearerToken),
-		fmt.Sprintf("%s/compute/v1/projects/%s?fields=id", metadataserver.ServiceEndpoint("compute"), projectID))
+func setPacemakerAPIAccess(ctx context.Context, labels map[string]string, projectID, bearerToken string, client *http.Client) {
+	if client == nil {
+		client = &http.Client{Timeout: apiAccessTimeout}
+	}
+
+	escapedProjectID := url.PathEscape(projectID)
+	computeURL := fmt.Sprintf("%s/compute/v1/projects/%s?fields=id", metadataserver.ServiceEndpoint("compute"), escapedProjectID)
+	fenceAgentComputeAPIAccess, err := checkAPIAccess(ctx, client, http.MethodGet, computeURL, bearerToken, nil)
 	if err != nil {
 		log.CtxLogger(ctx).Debugw("Could not obtain fence agent compute API Access", log.Error(err))
 	}
 
-	fenceAgentLoggingAPIAccess, err := checkAPIAccess(ctx, exec,
-		"-H",
-		fmt.Sprintf("Authorization: Bearer %s", bearerToken),
-		metadataserver.ServiceEndpoint("logging")+"/v2/entries:write",
-		"-X",
-		"POST",
-		"-H",
-		"Content-Type: application/json",
-		"-d",
-		fmt.Sprintf(`{"dryRun": true, "entries": [{"logName": "projects/%s`, projectID)+
-			`/logs/test-log", "resource": {"type": "gce_instance"}, "textPayload": "foo"}]}`)
+	var fenceAgentLoggingAPIAccess bool
+	loggingBody, err := json.Marshal(loggingWriteRequest{
+		DryRun: true,
+		Entries: []loggingEntry{{
+			LogName:     fmt.Sprintf("projects/%s/logs/test-log", escapedProjectID),
+			Resource:    loggingResource{Type: "gce_instance"},
+			TextPayload: "foo",
+		}},
+	})
 	if err != nil {
-		log.CtxLogger(ctx).Debugw("Could not obtain fence agent logging API Access", log.Error(err))
+		log.CtxLogger(ctx).Debugw("Could not marshal fence agent logging API request", log.Error(err))
+	} else {
+		loggingURL := metadataserver.ServiceEndpoint("logging") + "/v2/entries:write"
+		fenceAgentLoggingAPIAccess, err = checkAPIAccess(ctx, client, http.MethodPost, loggingURL, bearerToken, loggingBody)
+		if err != nil {
+			log.CtxLogger(ctx).Debugw("Could not obtain fence agent logging API Access", log.Error(err))
+		}
 	}
+
 	labels["fence_agent_compute_api_access"] = strconv.FormatBool(fenceAgentComputeAPIAccess)
 	labels["fence_agent_logging_api_access"] = strconv.FormatBool(fenceAgentLoggingAPIAccess)
 }
 
 // checkAPIAccess checks if the given API endpoint is accessible.
-func checkAPIAccess(ctx context.Context, exec commandlineexecutor.Execute, args ...string) (bool, error) {
-	/*
-	   ResponseError encodes a potential response error returned via the pacemaker authorization token
-	   google API check.
-	*/
-	type ResponseError struct {
-		Code    string
-		Message string
+func checkAPIAccess(ctx context.Context, client *http.Client, method, endpointURL, bearerToken string, body []byte) (bool, error) {
+	type responseError struct {
+		Code    any    `json:"code"`
+		Message string `json:"message"`
+	}
+	type jsonResponse struct {
+		ResponseError *responseError `json:"error"`
 	}
 
-	/*
-	   JSONResponse stores an encoded JSON response payload from a google API endpoint.
-	*/
-	type JSONResponse struct {
-		ResponseError *ResponseError `json:"error"`
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpointURL, bodyReader)
+	if err != nil {
+		return false, fmt.Errorf("creating API access request: %v", err)
+	}
+	(&oauth2.Token{AccessToken: bearerToken}).SetAuthHeader(req)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 
-	result := exec(ctx, commandlineexecutor.Params{
-		Executable: "curl",
-		Args:       args,
-	})
-	if result.Error != nil {
-		// Curl failed. We can't conclude anything about the ACL.
-		return false, result.Error
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("executing API access request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
+	if err != nil {
+		return false, fmt.Errorf("reading API access response: %v", err)
 	}
 
-	jsonResponse := new(JSONResponse)
-
-	if err := json.Unmarshal([]byte(result.StdOut), jsonResponse); err != nil {
-		// Malformed JSON response.  We can't conclude anything about the ACL
-		return false, err
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return false, nil
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return false, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
 
-	return jsonResponse.ResponseError == nil, nil
+	parsed := new(jsonResponse)
+	if err := json.Unmarshal(respBody, parsed); err != nil {
+		return false, fmt.Errorf("parsing API access response: %v", err)
+	}
+
+	return parsed.ResponseError == nil, nil
 }
 
 // isPacemakerTruthy returns true if val represents a Pacemaker truthy boolean value.

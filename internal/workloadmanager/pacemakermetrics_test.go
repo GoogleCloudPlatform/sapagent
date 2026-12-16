@@ -19,6 +19,9 @@ package workloadmanager
 import (
 	"context"
 	_ "embed"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -37,12 +40,19 @@ import (
 	cdpb "github.com/GoogleCloudPlatform/sapagent/protos/collectiondefinition"
 )
 
-type fakeToken struct {
-	T *oauth2.Token
-}
+type (
+	fakeToken struct {
+		T *oauth2.Token
+	}
+	roundTripFunc func(*http.Request) (*http.Response, error)
+)
 
 func (ft fakeToken) Token() (*oauth2.Token, error) {
 	return ft.T, nil
+}
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
 
 var (
@@ -252,18 +262,35 @@ func TestCollectPacemakerMetricsFromConfig(t *testing.T) {
 			defaultIIR.Read(context.Background(), defaultConfiguration, defaultMapperFunc)
 			want := test.wantPacemakerMetrics(nts, test.wantPacemakerExists, "test-os-version")
 
+			exec := func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
+				if params.Executable == "curl" {
+					t.Errorf("CollectPacemakerMetricsFromConfig() executed curl subprocess, want in-process HTTP client")
+				}
+				return test.exec(ctx, params)
+			}
+			httpClient := &http.Client{
+				Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusForbidden,
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"code":403,"message":"denied"}}`)),
+						Header:     make(http.Header),
+					}, nil
+				}),
+			}
+
 			p := Parameters{
 				Config:                defaultConfiguration,
-				Execute:               test.exec,
+				Execute:               exec,
 				Exists:                defaultExists,
 				ConfigFileReader:      defaultFileReader,
 				DefaultTokenGetter:    defaultTokenGetter,
 				JSONCredentialsGetter: defaultCredGetter,
+				HTTPClient:            httpClient,
 				WorkloadConfig:        collectionDefinition.GetWorkloadValidation(),
 				OSType:                "linux",
 				osVendorID:            test.osVendorID,
 			}
-			got := CollectPacemakerMetricsFromConfig(context.Background(), p)
+			got := CollectPacemakerMetricsFromConfig(t.Context(), p)
 			if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
 				t.Errorf("CollectPacemakerMetricsFromConfig() returned unexpected metric labels diff (-want +got):\n%s", diff)
 			}

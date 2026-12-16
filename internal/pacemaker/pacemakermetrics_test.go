@@ -23,6 +23,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -64,7 +66,27 @@ type (
 		err error
 		out string
 	}
+	roundTripFunc func(*http.Request) (*http.Response, error)
 )
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func newMockHTTPClient(statusCode int, body string, err error) *http.Client {
+	return &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			if err != nil {
+				return nil, err
+			}
+			return &http.Response{
+				StatusCode: statusCode,
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+}
 
 var (
 	//go:embed test_data/credentials.json
@@ -541,86 +563,113 @@ func mustParseCRMMon(t *testing.T, xmlData string) *CRMMon {
 
 func TestCheckAPIAccess(t *testing.T) {
 	tests := []struct {
-		name    string
-		exec    commandlineexecutor.Execute
-		args    []string
-		want    bool
-		wantErr error
+		name        string
+		client      *http.Client
+		method      string
+		endpointURL string
+		body        []byte
+		want        bool
+		wantErr     bool
 	}{
 		{
-			name: "CheckAPIAccessCurlError",
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: "",
-					StdErr: "",
-					Error:  errors.New("Could not resolve URL"),
-				}
-			},
-			args:    []string{},
-			want:    false,
-			wantErr: cmpopts.AnyError,
+			name:        "transport_error",
+			client:      newMockHTTPClient(0, "", errors.New("could not resolve URL")),
+			method:      http.MethodGet,
+			endpointURL: "https://compute.googleapis.com/compute/v1/projects/test-project?fields=id",
+			want:        false,
+			wantErr:     true,
 		},
 		{
-			name: "CheckAPIAccessInvalidJSON",
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: "<http>Error 403</http>",
-					StdErr: "",
-				}
-			},
-			args:    []string{},
-			want:    false,
-			wantErr: cmpopts.AnyError,
+			name:        "invalid_url",
+			client:      newMockHTTPClient(http.StatusOK, jsonHealthyResponse, nil),
+			method:      http.MethodGet,
+			endpointURL: "://bad-url",
+			want:        false,
+			wantErr:     true,
 		},
 		{
-			name: "CheckAPIAccessValidJSONResponseError",
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: jsonResponseError,
-					StdErr: "",
-				}
-			},
-			args:    []string{},
-			want:    false,
-			wantErr: nil,
+			name:        "unauthorized_status",
+			client:      newMockHTTPClient(http.StatusUnauthorized, `{"error":{"code":401,"message":"unauthorized"}}`, nil),
+			method:      http.MethodGet,
+			endpointURL: "https://compute.googleapis.com/compute/v1/projects/test-project?fields=id",
+			want:        false,
+			wantErr:     false,
 		},
 		{
-			name: "CheckAPIAccessValidJSON",
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: jsonHealthyResponse,
-					StdErr: "",
-				}
-			},
-			args:    []string{},
-			want:    true,
-			wantErr: nil,
+			name:        "forbidden_status",
+			client:      newMockHTTPClient(http.StatusForbidden, `{"error":{"code":403,"message":"permission denied"}}`, nil),
+			method:      http.MethodGet,
+			endpointURL: "https://compute.googleapis.com/compute/v1/projects/test-project?fields=id",
+			want:        false,
+			wantErr:     false,
 		},
 		{
-			name: "CheckAPIAccessValidJSONButWithError",
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: jsonHealthyResponse,
-					StdErr: "",
-					Error:  errors.New("Could not resolve URL"),
-				}
-			},
-			args:    []string{},
-			want:    false,
-			wantErr: cmpopts.AnyError,
+			name:        "server_error_status",
+			client:      newMockHTTPClient(http.StatusInternalServerError, `{"error":{"code":500,"message":"internal error"}}`, nil),
+			method:      http.MethodGet,
+			endpointURL: "https://compute.googleapis.com/compute/v1/projects/test-project?fields=id",
+			want:        false,
+			wantErr:     true,
+		},
+		{
+			name:        "invalid_json_body",
+			client:      newMockHTTPClient(http.StatusOK, "<http>Error 403</http>", nil),
+			method:      http.MethodGet,
+			endpointURL: "https://compute.googleapis.com/compute/v1/projects/test-project?fields=id",
+			want:        false,
+			wantErr:     true,
+		},
+		{
+			name:        "valid_json_response_error_string_code",
+			client:      newMockHTTPClient(http.StatusOK, jsonResponseError, nil),
+			method:      http.MethodGet,
+			endpointURL: "https://compute.googleapis.com/compute/v1/projects/test-project?fields=id",
+			want:        false,
+			wantErr:     false,
+		},
+		{
+			name:        "valid_json_response_error_numeric_code",
+			client:      newMockHTTPClient(http.StatusOK, `{"error":{"code":403,"message":"denied"}}`, nil),
+			method:      http.MethodGet,
+			endpointURL: "https://compute.googleapis.com/compute/v1/projects/test-project?fields=id",
+			want:        false,
+			wantErr:     false,
+		},
+		{
+			name:        "valid_json_null_error",
+			client:      newMockHTTPClient(http.StatusOK, jsonHealthyResponse, nil),
+			method:      http.MethodGet,
+			endpointURL: "https://compute.googleapis.com/compute/v1/projects/test-project?fields=id",
+			want:        true,
+			wantErr:     false,
+		},
+		{
+			name:        "valid_json_empty_object",
+			client:      newMockHTTPClient(http.StatusOK, `{}`, nil),
+			method:      http.MethodPost,
+			endpointURL: "https://logging.googleapis.com/v2/entries:write",
+			body:        []byte(`{"dryRun":true}`),
+			want:        true,
+			wantErr:     false,
+		},
+		{
+			name:        "valid_json_compute_id",
+			client:      newMockHTTPClient(http.StatusOK, `{"id":"123456789"}`, nil),
+			method:      http.MethodGet,
+			endpointURL: "https://compute.googleapis.com/compute/v1/projects/test-project?fields=id",
+			want:        true,
+			wantErr:     false,
 		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			got, gotErr := checkAPIAccess(context.Background(), test.exec, test.args...)
-
-			if diff := cmp.Diff(test.want, got); diff != "" {
-				t.Errorf("checkAPIAccess() returned unexpected metric labels diff (-want +got):\n%s", diff)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, gotErr := checkAPIAccess(t.Context(), tc.client, tc.method, tc.endpointURL, "test-token", tc.body)
+			if got != tc.want {
+				t.Errorf("checkAPIAccess(%q, %q) = %v, want %v", tc.method, tc.endpointURL, got, tc.want)
 			}
-
-			if !cmp.Equal(test.wantErr, gotErr, cmpopts.EquateErrors()) {
-				t.Errorf("checkAPIAccess got error %v, want error %v", gotErr, test.wantErr)
+			if (gotErr != nil) != tc.wantErr {
+				t.Errorf("checkAPIAccess(%q, %q) error = %v, wantErr %v", tc.method, tc.endpointURL, gotErr, tc.wantErr)
 			}
 		})
 	}
@@ -628,45 +677,37 @@ func TestCheckAPIAccess(t *testing.T) {
 
 func TestSetPacemakerAPIAccess(t *testing.T) {
 	tests := []struct {
-		name string
-		exec commandlineexecutor.Execute
-		want map[string]string
+		name   string
+		client *http.Client
+		want   map[string]string
 	}{
 		{
-			name: "TestAccessFailures",
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: jsonResponseError,
-					StdErr: "",
-				}
-			},
+			name:   "access_failures_json_error",
+			client: newMockHTTPClient(http.StatusOK, jsonResponseError, nil),
 			want: map[string]string{
 				"fence_agent_compute_api_access": "false",
 				"fence_agent_logging_api_access": "false",
 			},
 		},
 		{
-			name: "TestAccessErrors",
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: "",
-					StdErr: "",
-					Error:  errors.New("Could not resolve URL"),
-				}
-			},
+			name:   "access_failures_forbidden",
+			client: newMockHTTPClient(http.StatusForbidden, `{"error":{"code":403,"message":"denied"}}`, nil),
 			want: map[string]string{
 				"fence_agent_compute_api_access": "false",
 				"fence_agent_logging_api_access": "false",
 			},
 		},
 		{
-			name: "TestAccessSuccessful",
-			exec: func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
-				return commandlineexecutor.Result{
-					StdOut: jsonHealthyResponse,
-					StdErr: "",
-				}
+			name:   "access_errors",
+			client: newMockHTTPClient(0, "", errors.New("could not resolve URL")),
+			want: map[string]string{
+				"fence_agent_compute_api_access": "false",
+				"fence_agent_logging_api_access": "false",
 			},
+		},
+		{
+			name:   "access_successful",
+			client: newMockHTTPClient(http.StatusOK, jsonHealthyResponse, nil),
 			want: map[string]string{
 				"fence_agent_compute_api_access": "true",
 				"fence_agent_logging_api_access": "true",
@@ -674,13 +715,137 @@ func TestSetPacemakerAPIAccess(t *testing.T) {
 		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
 			got := map[string]string{}
-			setPacemakerAPIAccess(context.Background(), got, "", "", test.exec)
+			setPacemakerAPIAccess(t.Context(), got, "test-project", "test-token", tc.client)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("setPacemakerAPIAccess() returned unexpected diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
 
-			if diff := cmp.Diff(test.want, got); diff != "" {
-				t.Errorf("setPacemakerAPIAccess() returned unexpected metric labels diff (-want +got):\n%s", diff)
+func TestSetPacemakerAPIAccessRequestEncodingAndAuth(t *testing.T) {
+	tests := []struct {
+		name        string
+		projectID   string
+		bearerToken string
+	}{
+		{
+			name:        "standard_project_id",
+			projectID:   "core-connect-dev",
+			bearerToken: "ya29.test-token",
+		},
+		{
+			name:        "path_and_query_injection_chars",
+			projectID:   "proj/../other?injected=1#frag",
+			bearerToken: "ya29.test-token",
+		},
+		{
+			name:        "json_injection_chars",
+			projectID:   `proj","dryRun":false,"x":"`,
+			bearerToken: "ya29.test-token",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			type capturedRequest struct {
+				method      string
+				rawURL      string
+				query       string
+				authHeader  string
+				contentType string
+				body        []byte
+			}
+			var captured []capturedRequest
+			client := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					var bodyBytes []byte
+					if req.Body != nil {
+						var err error
+						bodyBytes, err = io.ReadAll(req.Body)
+						if err != nil {
+							return nil, err
+						}
+					}
+					captured = append(captured, capturedRequest{
+						method:      req.Method,
+						rawURL:      req.URL.String(),
+						query:       req.URL.RawQuery,
+						authHeader:  req.Header.Get("Authorization"),
+						contentType: req.Header.Get("Content-Type"),
+						body:        bodyBytes,
+					})
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(`{}`)),
+						Header:     make(http.Header),
+					}, nil
+				}),
+			}
+
+			labels := map[string]string{}
+			setPacemakerAPIAccess(t.Context(), labels, tc.projectID, tc.bearerToken, client)
+
+			wantLabels := map[string]string{
+				"fence_agent_compute_api_access": "true",
+				"fence_agent_logging_api_access": "true",
+			}
+			if diff := cmp.Diff(wantLabels, labels); diff != "" {
+				t.Errorf("setPacemakerAPIAccess(%q) labels diff (-want +got):\n%s", tc.projectID, diff)
+			}
+			if len(captured) != 2 {
+				t.Fatalf("setPacemakerAPIAccess(%q) made %d HTTP requests, want 2", tc.projectID, len(captured))
+			}
+
+			wantAuth := "Bearer " + tc.bearerToken
+			escapedProjectID := url.PathEscape(tc.projectID)
+
+			computeReq := captured[0]
+			if computeReq.method != http.MethodGet {
+				t.Errorf("compute request method = %q, want %q", computeReq.method, http.MethodGet)
+			}
+			wantComputeURL := fmt.Sprintf("https://compute.googleapis.com/compute/v1/projects/%s?fields=id", escapedProjectID)
+			if computeReq.rawURL != wantComputeURL {
+				t.Errorf("compute request URL = %q, want %q", computeReq.rawURL, wantComputeURL)
+			}
+			if computeReq.query != "fields=id" {
+				t.Errorf("compute request query = %q, want %q", computeReq.query, "fields=id")
+			}
+			if computeReq.authHeader != wantAuth {
+				t.Errorf("compute request Authorization header = %q, want %q", computeReq.authHeader, wantAuth)
+			}
+
+			loggingReq := captured[1]
+			if loggingReq.method != http.MethodPost {
+				t.Errorf("logging request method = %q, want %q", loggingReq.method, http.MethodPost)
+			}
+			wantLoggingURL := "https://logging.googleapis.com/v2/entries:write"
+			if loggingReq.rawURL != wantLoggingURL {
+				t.Errorf("logging request URL = %q, want %q", loggingReq.rawURL, wantLoggingURL)
+			}
+			if loggingReq.authHeader != wantAuth {
+				t.Errorf("logging request Authorization header = %q, want %q", loggingReq.authHeader, wantAuth)
+			}
+			if loggingReq.contentType != "application/json" {
+				t.Errorf("logging request Content-Type = %q, want %q", loggingReq.contentType, "application/json")
+			}
+			var gotPayload loggingWriteRequest
+			if err := json.Unmarshal(loggingReq.body, &gotPayload); err != nil {
+				t.Fatalf("json.Unmarshal(logging request body %q) failed: %v", string(loggingReq.body), err)
+			}
+			wantPayload := loggingWriteRequest{
+				DryRun: true,
+				Entries: []loggingEntry{{
+					LogName:     fmt.Sprintf("projects/%s/logs/test-log", escapedProjectID),
+					Resource:    loggingResource{Type: "gce_instance"},
+					TextPayload: "foo",
+				}},
+			}
+			if diff := cmp.Diff(wantPayload, gotPayload); diff != "" {
+				t.Errorf("logging request payload diff (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -1604,6 +1769,7 @@ func TestCollectPacemakerMetrics(t *testing.T) {
 		fileReader          ConfigFileReader
 		credGetter          JSONCredentialsGetter
 		tokenGetter         DefaultTokenGetter
+		httpClient          *http.Client
 		wantPacemakerExists float64
 		wantPacemakerLabels func(*timestamppb.Timestamp, float64, string, string) map[string]string
 		locationPref        string
@@ -1698,25 +1864,50 @@ func TestCollectPacemakerMetrics(t *testing.T) {
 			name:       "ServiceAccountReadWithAccess",
 			osVendorID: "rhel",
 			exec: func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
-				if params.Executable == "curl" {
-					if params.Args[2] == "https://compute.googleapis.com/compute/v1/projects/core-connect-dev?fields=id" {
-						return commandlineexecutor.Result{
-							StdOut: jsonHealthyResponse,
-							StdErr: "",
-						}
-					}
-					if params.Args[8] == fmt.Sprintf(`{"dryRun": true, "entries": [{"logName": "projects/%s`, "core-connect-dev")+
-						`/logs/test-log", "resource": {"type": "gce_instance"}, "textPayload": "foo"}]}` {
-						return commandlineexecutor.Result{
-							StdOut: jsonHealthyResponse,
-							StdErr: "",
-						}
-					}
-				}
 				return commandlineexecutor.Result{
 					StdOut: pacemakerServiceAccountXML,
 					StdErr: "",
 				}
+			},
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if req.Header.Get("Authorization") != "Bearer "+defaultCredentials {
+						return &http.Response{
+							StatusCode: http.StatusUnauthorized,
+							Body:       io.NopCloser(strings.NewReader(jsonResponseError)),
+							Header:     make(http.Header),
+						}, nil
+					}
+					if req.Method == http.MethodGet && req.URL.String() == "https://compute.googleapis.com/compute/v1/projects/core-connect-dev?fields=id" {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(strings.NewReader(jsonHealthyResponse)),
+							Header:     make(http.Header),
+						}, nil
+					}
+					if req.Method == http.MethodPost && req.URL.String() == "https://logging.googleapis.com/v2/entries:write" {
+						bodyBytes, err := io.ReadAll(req.Body)
+						if err != nil {
+							return nil, err
+						}
+						var payload loggingWriteRequest
+						if err := json.Unmarshal(bodyBytes, &payload); err == nil &&
+							payload.DryRun &&
+							len(payload.Entries) == 1 &&
+							payload.Entries[0].LogName == "projects/core-connect-dev/logs/test-log" {
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Body:       io.NopCloser(strings.NewReader(jsonHealthyResponse)),
+								Header:     make(http.Header),
+							}, nil
+						}
+					}
+					return &http.Response{
+						StatusCode: http.StatusForbidden,
+						Body:       io.NopCloser(strings.NewReader(jsonResponseError)),
+						Header:     make(http.Header),
+					}, nil
+				}),
 			},
 			exists:              defaultExists,
 			config:              defaultConfiguration,
@@ -1880,25 +2071,37 @@ func TestCollectPacemakerMetrics(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			defaultIIR.Read(context.Background(), test.config, defaultMapperFunc)
+			defaultIIR.Read(t.Context(), test.config, defaultMapperFunc)
 			want := test.wantPacemakerLabels(nts, test.wantPacemakerExists, "test-os-version", test.locationPref)
+
+			httpClient := test.httpClient
+			if httpClient == nil {
+				httpClient = newMockHTTPClient(http.StatusForbidden, jsonResponseError, nil)
+			}
+			exec := func(ctx context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
+				if params.Executable == "curl" {
+					t.Errorf("CollectPacemakerMetrics() executed curl subprocess with args %v, want in-process HTTP client", params.Args)
+				}
+				return test.exec(ctx, params)
+			}
 
 			p := Parameters{
 				Config:                test.config,
-				Execute:               test.exec,
+				Execute:               exec,
 				Exists:                test.exists,
 				ConfigFileReader:      test.fileReader,
 				DefaultTokenGetter:    test.tokenGetter,
 				JSONCredentialsGetter: test.credGetter,
+				HTTPClient:            httpClient,
 				WorkloadConfig:        test.workloadConfig,
 				OSVendorID:            test.osVendorID,
 			}
-			val, got := CollectPacemakerMetrics(context.Background(), p)
+			val, got := CollectPacemakerMetrics(t.Context(), p)
 			if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
-				t.Errorf("CollectPacemakerMetricsFromConfig() returned unexpected metric labels diff (-want +got):\n%s", diff)
+				t.Errorf("CollectPacemakerMetrics() returned unexpected metric labels diff (-want +got):\n%s", diff)
 			}
 			if val != test.wantPacemakerExists {
-				t.Errorf("CollectPacemakerMetricsFromConfig() returned unexpected value: got %v, want %v", val, test.wantPacemakerExists)
+				t.Errorf("CollectPacemakerMetrics() returned unexpected value: got %v, want %v", val, test.wantPacemakerExists)
 			}
 		})
 	}
@@ -3672,17 +3875,27 @@ func TestSetHealthCheckInternalLoadBalancerMetrics(t *testing.T) {
 
 func TestSetPacemakerAPIAccessRequestBodyIsValidJSON(t *testing.T) {
 	var gotBodies []string
-	exec := func(_ context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
-		for i, arg := range params.Args {
-			if arg == "-d" && i+1 < len(params.Args) {
-				gotBodies = append(gotBodies, params.Args[i+1])
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Body != nil {
+				bodyBytes, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				if len(bodyBytes) > 0 {
+					gotBodies = append(gotBodies, string(bodyBytes))
+				}
 			}
-		}
-		return commandlineexecutor.Result{StdOut: jsonHealthyResponse}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(jsonHealthyResponse)),
+				Header:     make(http.Header),
+			}, nil
+		}),
 	}
 
 	got := map[string]string{}
-	setPacemakerAPIAccess(context.Background(), got, "test-project", "token", exec)
+	setPacemakerAPIAccess(t.Context(), got, "test-project", "token", client)
 
 	if len(gotBodies) != 1 {
 		t.Fatalf("setPacemakerAPIAccess() sent %d request bodies, want 1", len(gotBodies))
@@ -3695,17 +3908,19 @@ func TestSetPacemakerAPIAccessRequestBodyIsValidJSON(t *testing.T) {
 func TestSetPacemakerAPIAccessUniverseDomain(t *testing.T) {
 	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "apis-berlin-build0.goog")
 	var gotURLs []string
-	exec := func(_ context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
-		for _, arg := range params.Args {
-			if strings.HasPrefix(arg, "https://") {
-				gotURLs = append(gotURLs, arg)
-			}
-		}
-		return commandlineexecutor.Result{StdOut: jsonHealthyResponse}
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			gotURLs = append(gotURLs, req.URL.String())
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(jsonHealthyResponse)),
+				Header:     make(http.Header),
+			}, nil
+		}),
 	}
 
 	got := map[string]string{}
-	setPacemakerAPIAccess(context.Background(), got, "test-project", "token", exec)
+	setPacemakerAPIAccess(t.Context(), got, "test-project", "token", client)
 
 	wantURLs := []string{
 		"https://compute.apis-berlin-build0.goog/compute/v1/projects/test-project?fields=id",
@@ -3851,6 +4066,9 @@ func TestCollectPacemakerMigrationThresholdAndResourceStickiness(t *testing.T) {
 			p := Parameters{
 				Config: defaultConfiguration,
 				Execute: func(_ context.Context, params commandlineexecutor.Params) commandlineexecutor.Result {
+					if params.Executable == "curl" {
+						t.Errorf("CollectPacemakerMetrics() executed curl subprocess, want in-process HTTP client")
+					}
 					if params.Executable == "rpm" {
 						return commandlineexecutor.Result{}
 					}
@@ -3859,6 +4077,7 @@ func TestCollectPacemakerMigrationThresholdAndResourceStickiness(t *testing.T) {
 				Exists:             defaultExists,
 				ConfigFileReader:   defaultFileReader,
 				DefaultTokenGetter: defaultToxenGetter,
+				HTTPClient:         newMockHTTPClient(http.StatusForbidden, jsonResponseError, nil),
 				WorkloadConfig:     collectionDefinition.GetWorkloadValidation(),
 				OSVendorID:         "sles",
 			}

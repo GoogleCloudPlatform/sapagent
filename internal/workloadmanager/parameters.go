@@ -19,6 +19,7 @@ package workloadmanager
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 
 	"golang.org/x/oauth2/google"
@@ -76,6 +77,7 @@ type Parameters struct {
 	TimeSeriesCreator     cloudmonitoring.TimeSeriesCreator
 	DefaultTokenGetter    DefaultTokenGetter
 	JSONCredentialsGetter JSONCredentialsGetter
+	HTTPClient            *http.Client
 	OSType                string
 	BackOffs              *cloudmonitoring.BackOffIntervals
 	HeartbeatSpec         *heartbeat.Spec
