@@ -20,13 +20,16 @@ package hana
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
+	"github.com/GoogleCloudPlatform/sapagent/internal/databaseconnector"
 	"github.com/GoogleCloudPlatform/sapagent/internal/processmetrics/sapcontrol"
 	"github.com/GoogleCloudPlatform/sapagent/internal/sapcontrolclient"
 	"github.com/GoogleCloudPlatform/sapagent/internal/system/sapdiscovery"
@@ -50,6 +53,22 @@ type (
 		state, overallTime, serverTime int64
 	}
 
+	hanaQueryRows interface {
+		Next() bool
+		Err() error
+		Close() error
+	}
+
+	hanaDBHandle interface {
+		Ping(ctx context.Context) error
+		Query(ctx context.Context, query string) (hanaQueryRows, error)
+		Close() error
+	}
+
+	dbHandleAdapter struct {
+		handle *databaseconnector.DBHandle
+	}
+
 	// InstanceProperties has necessary context for Metrics collection.
 	// InstanceProperties implements Collector interface for HANA.
 	InstanceProperties struct {
@@ -61,13 +80,31 @@ type (
 		PMBackoffPolicy    backoff.BackOffContext
 		ReplicationConfig  sapdiscovery.ReplicationConfig
 		SapSystemInterface system.SapSystemDiscoveryInterface
+		createDBHandle     func(ctx context.Context, p databaseconnector.Params) (hanaDBHandle, error)
 	}
 )
+
+func (a *dbHandleAdapter) Ping(ctx context.Context) error {
+	return a.handle.Ping(ctx)
+}
+
+func (a *dbHandleAdapter) Query(ctx context.Context, query string) (hanaQueryRows, error) {
+	rows, err := a.handle.Query(ctx, query, nil)
+	if err != nil || rows == nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func (a *dbHandleAdapter) Close() error {
+	return a.handle.Close()
+}
 
 // HANA DB locks the user out after 3 failed authentication attempts, so we
 // will have only two max fail counts.
 const (
 	maxHANAQueryFailCount = 2
+	hanaQueryTimeout      = 60 * time.Second
 )
 
 // HANA HA replication: Any code from 10-15 is a valid return code. Anything else needs to be treated as failure.
@@ -341,24 +378,24 @@ func fetchHANAReplicationSite(ctx context.Context, p *InstanceProperties) (sapb.
 	return sapdiscovery.HANASite(mode), nil
 }
 
-// runHANAQuery runs the hana query and returns the state and time taken in a struct.
-// Uses SAP Instance's hana_db_user/hana_db_password or hdbuserstore_key for authentication with the DB.
+// runHANAQuery runs the HANA query and returns the state and time taken in a struct.
+// Uses hdbuserstore_key via hdbsql or hana_db_user/hana_db_password via the in-process go-hdb driver.
 // Returns an error in case of failures.
 func runHANAQuery(ctx context.Context, p *InstanceProperties, exec commandlineexecutor.Execute) (queryState, error) {
-	port := fmt.Sprintf("3%s15", p.SAPInstance.GetInstanceNumber())
-	hdbsql := fmt.Sprintf("/usr/sap/%s/%s/exe/hdbsql", p.SAPInstance.GetSapsid(), p.SAPInstance.GetInstanceId())
-	auth := ""
 	if p.SAPInstance.GetHdbuserstoreKey() != "" {
-		auth = fmt.Sprintf("-U %s", p.SAPInstance.GetHdbuserstoreKey())
-	} else {
-		auth = fmt.Sprintf("-n localhost:%s -u %s -p %s", port, p.SAPInstance.GetHanaDbUser(), p.SAPInstance.GetHanaDbPassword())
+		return runHANAQueryViaHDBSQL(ctx, p, exec)
 	}
-	args := fmt.Sprintf("%s -j '%s'", auth, hanaQuery)
+	return runHANAQueryViaDBConnector(ctx, p)
+}
+
+func runHANAQueryViaHDBSQL(ctx context.Context, p *InstanceProperties, exec commandlineexecutor.Execute) (queryState, error) {
+	hdbsql := fmt.Sprintf("/usr/sap/%s/%s/exe/hdbsql", p.SAPInstance.GetSapsid(), p.SAPInstance.GetInstanceId())
+	args := []string{"-U", p.SAPInstance.GetHdbuserstoreKey(), "-j", hanaQuery}
 
 	result := exec(ctx, commandlineexecutor.Params{
-		Executable:  hdbsql,
-		ArgsToSplit: args,
-		User:        p.SAPInstance.GetUser(),
+		Executable: hdbsql,
+		Args:       args,
+		User:       p.SAPInstance.GetUser(),
 	})
 	log.CtxLogger(ctx).Debugw("HANA query command returned", "sql", hdbsql, "stdout", result.StdOut, "stderror", result.StdErr, "state", result.ExitCode, "err", result.Error)
 	if strings.Contains(result.StdErr, "authentication failed") {
@@ -377,6 +414,88 @@ func runHANAQuery(ctx context.Context, p *InstanceProperties, exec commandlineex
 	}
 
 	return queryState{state: int64(result.ExitCode), overallTime: overallTime, serverTime: serverTime}, nil
+}
+
+func runHANAQueryViaDBConnector(ctx context.Context, p *InstanceProperties) (queryState, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, hanaQueryTimeout)
+	defer cancel()
+
+	port := fmt.Sprintf("3%s15", p.SAPInstance.GetInstanceNumber())
+	params := databaseconnector.Params{
+		Host:     "localhost",
+		Port:     port,
+		Username: p.SAPInstance.GetHanaDbUser(),
+		Password: p.SAPInstance.GetHanaDbPassword(),
+	}
+
+	createDB := p.createDBHandle
+	if createDB == nil {
+		createDB = func(ctx context.Context, params databaseconnector.Params) (hanaDBHandle, error) {
+			handle, err := databaseconnector.CreateDBHandle(ctx, params)
+			if err != nil {
+				return nil, err
+			}
+			return &dbHandleAdapter{handle: handle}, nil
+		}
+	}
+
+	overallStart := time.Now()
+	db, err := createDB(queryCtx, params)
+	if err != nil {
+		if databaseconnector.IsAuthError(err) {
+			p.HANAQueryFailCount++
+		}
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return queryState{}, fmt.Errorf("creating HANA DB handle for localhost:%s: %w", port, urlErr.Err)
+		}
+		return queryState{}, err
+	}
+	if db == nil {
+		return queryState{}, errors.New("HANA DB handle is nil")
+	}
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			log.CtxLogger(ctx).Debugw("Error closing HANA DB handle", log.Error(closeErr))
+		}
+	}()
+
+	if err := db.Ping(queryCtx); err != nil {
+		if databaseconnector.IsAuthError(err) {
+			p.HANAQueryFailCount++
+		}
+		return queryState{}, err
+	}
+
+	queryStart := time.Now()
+	rows, err := db.Query(queryCtx, hanaQuery)
+	if err != nil {
+		if databaseconnector.IsAuthError(err) {
+			p.HANAQueryFailCount++
+		}
+		return queryState{}, err
+	}
+	if rows == nil {
+		return queryState{}, errors.New("HANA query returned nil rows")
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			log.CtxLogger(ctx).Debugw("Error closing HANA query rows", log.Error(closeErr))
+		}
+	}()
+
+	for rows.Next() {
+	}
+	if err := rows.Err(); err != nil {
+		if databaseconnector.IsAuthError(err) {
+			p.HANAQueryFailCount++
+		}
+		return queryState{}, err
+	}
+
+	serverTime := time.Since(queryStart).Microseconds()
+	overallTime := time.Since(overallStart).Microseconds()
+	return queryState{state: 0, overallTime: overallTime, serverTime: serverTime}, nil
 }
 
 // parseQueryOutput parses a string to get the time taken by the query.

@@ -20,8 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -616,5 +619,322 @@ func TestQueryExecutionError(t *testing.T) {
 	}
 	if !errors.Is(gotErr, expectedError) {
 		t.Errorf("Query(%s) error = %v, want to contain %v", testQuery, gotErr, expectedError)
+	}
+}
+
+func TestDBHandleClose(t *testing.T) {
+	goHDBHandle, err := NewGoDBHandle(t.Context(), Params{Password: "fakePass"})
+	if err != nil {
+		t.Fatalf("NewGoDBHandle() unexpected error: %v", err)
+	}
+	cmdHandle, err := NewCMDDBHandle(Params{SID: "TST", HDBUserKey: "testKey"})
+	if err != nil {
+		t.Fatalf("NewCMDDBHandle() unexpected error: %v", err)
+	}
+
+	tests := []struct {
+		name   string
+		handle *DBHandle
+	}{
+		{
+			name:   "NilHandle",
+			handle: nil,
+		},
+		{
+			name:   "CMDHandle",
+			handle: cmdHandle,
+		},
+		{
+			name:   "GoHDBHandleNilDB",
+			handle: &DBHandle{useCMD: false},
+		},
+		{
+			name:   "GoHDBHandle",
+			handle: goHDBHandle,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.handle.Close(); err != nil {
+				t.Errorf("DBHandle.Close() = %v, want nil", err)
+			}
+		})
+	}
+
+	if err := goHDBHandle.Ping(t.Context()); err == nil {
+		t.Errorf("goHDBHandle.Ping() after Close() = nil, want error")
+	}
+}
+
+func TestQueryResultsClose(t *testing.T) {
+	tests := []struct {
+		name string
+		qr   *QueryResults
+	}{
+		{
+			name: "NilResults",
+			qr:   nil,
+		},
+		{
+			name: "CMDResults",
+			qr:   &QueryResults{useCMD: true},
+		},
+		{
+			name: "GoHDBResultsNilRows",
+			qr:   &QueryResults{useCMD: false},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.qr.Close(); err != nil {
+				t.Errorf("QueryResults.Close() = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestQueryResultsErr(t *testing.T) {
+	tests := []struct {
+		name string
+		qr   *QueryResults
+	}{
+		{
+			name: "NilResults",
+			qr:   nil,
+		},
+		{
+			name: "CMDResults",
+			qr:   &QueryResults{useCMD: true},
+		},
+		{
+			name: "GoHDBResultsNilRows",
+			qr:   &QueryResults{useCMD: false},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.qr.Err(); err != nil {
+				t.Errorf("QueryResults.Err() = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestBuildHDBDSNRoundTrip(t *testing.T) {
+	const (
+		specialUser = "user?param=1@evilhost"
+		specialPass = "pass with spaces & % + ? @ #"
+	)
+	dsn, err := buildHDBDSN(Params{
+		Host:     "localhost",
+		Port:     "30015",
+		Username: specialUser,
+		Password: specialPass,
+	})
+	if err != nil {
+		t.Fatalf("buildHDBDSN() unexpected error: %v", err)
+	}
+
+	parsed, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("url.Parse(%q) unexpected error: %v", dsn, err)
+	}
+	if parsed.Host != "localhost:30015" {
+		t.Errorf("url.Parse(dsn).Host = %q, want %q", parsed.Host, "localhost:30015")
+	}
+	if len(parsed.Query()) != 0 {
+		t.Errorf("url.Parse(dsn).Query() = %v, want empty query", parsed.Query())
+	}
+	if gotUser := parsed.User.Username(); gotUser != specialUser {
+		t.Errorf("url.Parse(dsn).User.Username() = %q, want %q", gotUser, specialUser)
+	}
+	if gotPass, ok := parsed.User.Password(); !ok || gotPass != specialPass {
+		t.Errorf("url.Parse(dsn).User.Password() = (%q, %v), want (%q, true)", gotPass, ok, specialPass)
+	}
+}
+
+func TestNewGoDBHandleDSNSafetyAndValidation(t *testing.T) {
+	invalidPEMPath := filepath.Join(t.TempDir(), "invalid.pem")
+	if err := os.WriteFile(invalidPEMPath, []byte("not-a-valid-pem"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", invalidPEMPath, err)
+	}
+
+	const specialPassword = "pass with spaces & % + ? @ #"
+
+	tests := []struct {
+		name    string
+		params  Params
+		wantErr bool
+	}{
+		{
+			name: "SpecialCharsInUserAndPassword",
+			params: Params{
+				Host:     "localhost",
+				Port:     "30015",
+				Username: "user?param=1@evilhost",
+				Password: specialPassword,
+			},
+			wantErr: false,
+		},
+		{
+			name: "EnableSSLWithSystemRootCA",
+			params: Params{
+				Host:           "localhost",
+				Port:           "30015",
+				Username:       "test-user",
+				Password:       specialPassword,
+				EnableSSL:      true,
+				HostNameInCert: "hana.example.com",
+			},
+			wantErr: false,
+		},
+		{
+			name: "InvalidHostWithQueryDelimiter",
+			params: Params{
+				Host:     "localhost?timeout=1",
+				Port:     "30015",
+				Username: "test-user",
+				Password: specialPassword,
+			},
+			wantErr: true,
+		},
+		{
+			name: "InvalidPortZero",
+			params: Params{
+				Host:     "localhost",
+				Port:     "0",
+				Username: "test-user",
+				Password: specialPassword,
+			},
+			wantErr: true,
+		},
+		{
+			name: "InvalidPortOutOfRange",
+			params: Params{
+				Host:     "localhost",
+				Port:     "65536",
+				Username: "test-user",
+				Password: specialPassword,
+			},
+			wantErr: true,
+		},
+		{
+			name: "InvalidPortNonNumeric",
+			params: Params{
+				Host:     "localhost",
+				Port:     "abc",
+				Username: "test-user",
+				Password: specialPassword,
+			},
+			wantErr: true,
+		},
+		{
+			name: "MissingRootCAFile",
+			params: Params{
+				Host:           "localhost",
+				Port:           "30015",
+				Username:       "test-user",
+				Password:       specialPassword,
+				EnableSSL:      true,
+				HostNameInCert: "hana.example.com",
+				RootCAFile:     filepath.Join(t.TempDir(), "missing.pem"),
+			},
+			wantErr: true,
+		},
+		{
+			name: "InvalidPEMRootCAFile",
+			params: Params{
+				Host:           "localhost",
+				Port:           "30015",
+				Username:       "test-user",
+				Password:       specialPassword,
+				EnableSSL:      true,
+				HostNameInCert: "hana.example.com",
+				RootCAFile:     invalidPEMPath,
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			handle, err := NewGoDBHandle(t.Context(), tc.params)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("NewGoDBHandle(%s) err = %v, wantErr = %v", tc.name, err, tc.wantErr)
+			}
+			if err != nil {
+				if strings.Contains(err.Error(), specialPassword) {
+					t.Errorf("NewGoDBHandle(%s) error %q leaked password", tc.name, err.Error())
+				}
+				return
+			}
+			defer handle.Close()
+		})
+	}
+}
+
+func TestSanitizeDBOpenError(t *testing.T) {
+	const (
+		host       = "localhost"
+		rawPass    = "pass with spaces@?%#"
+		dataSource = "hdb://user:pass%20with%20spaces%40%3F%25%23@localhost:30015"
+	)
+	encodedPass := strings.TrimPrefix(url.UserPassword("", rawPass).String(), ":")
+	innerErr := errors.New("invalid port")
+	safeErr := errors.New("driver not registered")
+
+	tests := []struct {
+		name         string
+		err          error
+		wantWrapped  error
+		wantRedacted bool
+	}{
+		{
+			name:         "URLErrorStripsURLAndPreservesUnderlyingError",
+			err:          &url.Error{Op: "parse", URL: dataSource, Err: innerErr},
+			wantWrapped:  innerErr,
+			wantRedacted: true,
+		},
+		{
+			name:         "NonURLErrorContainingRawPassword",
+			err:          fmt.Errorf("failed with password %s", rawPass),
+			wantRedacted: true,
+		},
+		{
+			name:         "NonURLErrorContainingEncodedPassword",
+			err:          fmt.Errorf("failed with encoded password %s", encodedPass),
+			wantRedacted: true,
+		},
+		{
+			name:         "NonURLErrorContainingFullDSN",
+			err:          fmt.Errorf("invalid dsn %s", dataSource),
+			wantRedacted: true,
+		},
+		{
+			name:         "SafeNonURLErrorReturnedUnchanged",
+			err:          safeErr,
+			wantWrapped:  safeErr,
+			wantRedacted: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeDBOpenError(tc.err, host, rawPass, dataSource)
+			if got == nil {
+				t.Fatalf("sanitizeDBOpenError(%s) = nil, want non-nil error", tc.name)
+			}
+			if tc.wantWrapped != nil && !errors.Is(got, tc.wantWrapped) {
+				t.Errorf("errors.Is(sanitizeDBOpenError(%s), %v) = false, want true (got %v)", tc.name, tc.wantWrapped, got)
+			}
+			if tc.wantRedacted {
+				if strings.Contains(got.Error(), rawPass) || strings.Contains(got.Error(), encodedPass) || strings.Contains(got.Error(), dataSource) {
+					t.Errorf("sanitizeDBOpenError(%s) = %q, leaked credentials", tc.name, got.Error())
+				}
+			}
+		})
 	}
 }

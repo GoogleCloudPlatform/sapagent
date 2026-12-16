@@ -22,6 +22,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -155,21 +156,66 @@ func NewGoDBHandle(ctx context.Context, p Params) (handle *DBHandle, err error) 
 		log.CtxLogger(ctx).Debug("Read from secret manager successful")
 	}
 
-	// Escape the special characters in the password string, HANA studio does this implicitly.
-	p.Password = url.QueryEscape(p.Password)
-	dataSource := "hdb://" + p.Username + ":" + p.Password + "@" + p.Host + ":" + p.Port
-	if p.EnableSSL {
-		dataSource = dataSource + "?TLSServerName=" + p.HostNameInCert + "&TLSRootCAFile=" + p.RootCAFile
+	dataSource, err := buildHDBDSN(p)
+	if err != nil {
+		return nil, err
 	}
 
 	db, err := sql.Open("hdb", dataSource)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeDBOpenError(err, p.Host, p.Password, dataSource)
 	}
 	return &DBHandle{
 		useCMD:      false,
 		goHDBHandle: db,
 	}, nil
+}
+
+// sanitizeDBOpenError strips credentials from database open errors while
+// preserving the underlying error for errors.Is / errors.As when possible.
+func sanitizeDBOpenError(err error, host, password, dataSource string) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("opening HANA database handle: %w", urlErr.Err)
+	}
+	errMsg := err.Error()
+	encodedPassword := strings.TrimPrefix(url.UserPassword("", password).String(), ":")
+	if (dataSource != "" && strings.Contains(errMsg, dataSource)) ||
+		(password != "" && (strings.Contains(errMsg, password) || (encodedPassword != "" && strings.Contains(errMsg, encodedPassword)))) {
+		return fmt.Errorf("opening HANA database handle for %s", host)
+	}
+	return err
+}
+
+// buildHDBDSN constructs a properly escaped go-hdb DSN using url.URL so special
+// characters in credentials (such as spaces, '?', or '@') cannot corrupt
+// authentication or inject DSN parameters, while remaining compatible with
+// go-hdb v1.16.11+ without calling deprecated Connector constructors.
+func buildHDBDSN(p Params) (string, error) {
+	if strings.ContainsAny(p.Host, "/?@# \t\r\n") {
+		return "", fmt.Errorf("invalid host %q", p.Host)
+	}
+	if p.Port != "" {
+		portNum, err := strconv.Atoi(p.Port)
+		if err != nil || portNum < 1 || portNum > 65535 {
+			return "", fmt.Errorf("invalid port %q", p.Port)
+		}
+	}
+
+	u := &url.URL{
+		Scheme: "hdb",
+		User:   url.UserPassword(p.Username, p.Password),
+		Host:   net.JoinHostPort(p.Host, p.Port),
+	}
+	if p.EnableSSL {
+		q := url.Values{}
+		q.Set("TLSServerName", p.HostNameInCert)
+		if p.RootCAFile != "" {
+			q.Set("TLSRootCAFile", p.RootCAFile)
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.String(), nil
 }
 
 // NewCMDDBHandle instantiates a command-line database handle.
@@ -261,6 +307,14 @@ func (db *DBHandle) Ping(ctx context.Context) error {
 	return err
 }
 
+// Close closes the underlying go-hdb database connection pool, if present.
+func (db *DBHandle) Close() error {
+	if db == nil || db.useCMD || db.goHDBHandle == nil {
+		return nil
+	}
+	return db.goHDBHandle.Close()
+}
+
 // Next iterates to the next row of result. Returns false if no more rows remain or the next row could not be read.
 func (qr *QueryResults) Next() bool {
 	if !qr.useCMD {
@@ -274,6 +328,22 @@ func (qr *QueryResults) Next() bool {
 	}
 	qr.cmdDBResultIndex++
 	return true
+}
+
+// Close closes the underlying go-hdb query result rows, if present.
+func (qr *QueryResults) Close() error {
+	if qr == nil || qr.useCMD || qr.goHDBResult == nil {
+		return nil
+	}
+	return qr.goHDBResult.Close()
+}
+
+// Err returns the error, if any, encountered during iteration of go-hdb query results.
+func (qr *QueryResults) Err() error {
+	if qr == nil || qr.useCMD || qr.goHDBResult == nil {
+		return nil
+	}
+	return qr.goHDBResult.Err()
 }
 
 // ReadRow parses the current row of results into destination.
