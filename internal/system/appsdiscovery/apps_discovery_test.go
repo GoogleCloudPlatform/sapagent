@@ -3991,7 +3991,7 @@ func TestDiscoverSAPApps(t *testing.T) {
 				Args:       []string{"-i", "-u", "abcadm", "sapcontrol", "-nr", "11", "-function", "GetSystemInstanceList"},
 			}, {
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/tmp/r3trans/tmp.log"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/run/google-cloud-sap-agent/r3trans/out/tmp.log"},
 			}, {
 				Executable: "sudo",
 				Args:       []string{"-i", "-u", "abcadm", "/usr/sap/ABC/J11/j2ee/configtool/batchconfig.csh", "-task", "get.versions.of.deployed.units"},
@@ -4160,7 +4160,7 @@ func TestDiscoverSAPApps(t *testing.T) {
 				Args:       []string{"-i", "-u", "abcadm", "sapcontrol", "-nr", "11", "-function", "GetSystemInstanceList"},
 			}, {
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/tmp/r3trans/tmp.log"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/run/google-cloud-sap-agent/r3trans/out/tmp.log"},
 			}, {
 				Executable: "sudo",
 				Args:       []string{"-i", "-u", "abcadm", "/usr/sap/ABC/J11/j2ee/configtool/batchconfig.csh", "-task", "get.versions.of.deployed.units"},
@@ -4302,7 +4302,7 @@ func TestDiscoverSAPApps(t *testing.T) {
 				Args:       []string{"-i", "-u", "abcadm", "sapcontrol", "-nr", "11", "-function", "GetSystemInstanceList"},
 			}, {
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/tmp/r3trans/tmp.log"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/run/google-cloud-sap-agent/r3trans/out/tmp.log"},
 			}, {
 				Executable: "sudo",
 				Args:       []string{"-i", "-u", "abcadm", "/usr/sap/ABC/J11/j2ee/configtool/batchconfig.csh", "-task", "get.versions.of.deployed.units"},
@@ -5280,13 +5280,13 @@ func TestDiscoverNetweaverABAP(t *testing.T) {
 		executor: fakeCommandExecutor{
 			params: []commandlineexecutor.Params{{
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/tmp/r3trans/tmp.log"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/run/google-cloud-sap-agent/r3trans/out/tmp.log"},
 			}, {
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-w", "/tmp/r3trans/output.txt", "/tmp/r3trans/export_products.ctl"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-w", "/run/google-cloud-sap-agent/r3trans/out/output.txt", "/run/google-cloud-sap-agent/r3trans/export_products.ctl"},
 			}, {
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-w", "/tmp/r3trans/output.txt", "-v", "-l", "/tmp/r3trans/export_products.dat"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-w", "/run/google-cloud-sap-agent/r3trans/out/output.txt", "-v", "-l", "/run/google-cloud-sap-agent/r3trans/out/export_products.dat"},
 			}},
 			results: []commandlineexecutor.Result{{
 				StdOut: `This is R3trans version 6.26 (release 753 - 17.01.22 - 17:53:42 ).
@@ -5326,20 +5326,6 @@ func TestDiscoverNetweaverABAP(t *testing.T) {
 		},
 		wantErr: cmpopts.AnyError,
 	}, {
-		name: "chmodErr",
-		app: &sappb.SAPInstance{
-			Sapsid:         defaultSID,
-			InstanceNumber: defaultInstanceNumber,
-		},
-		testFilesystem: &fakefs.FileSystem{
-			MkDirErr:     []error{nil},
-			ChmodErr:     []error{errors.New("test error")},
-			RemoveAllErr: []error{nil},
-			ReadFileResp: [][]byte{[]byte{}},
-			ReadFileErr:  []error{nil},
-		},
-		wantErr: cmpopts.AnyError,
-	}, {
 		name: "firstR3transErr",
 		app: &sappb.SAPInstance{
 			Sapsid:         defaultSID,
@@ -5347,7 +5333,6 @@ func TestDiscoverNetweaverABAP(t *testing.T) {
 		},
 		testFilesystem: &fakefs.FileSystem{
 			MkDirErr:     []error{nil},
-			ChmodErr:     []error{nil},
 			RemoveAllErr: []error{nil},
 			ReadFileResp: [][]byte{[]byte{}},
 			ReadFileErr:  []error{nil},
@@ -5355,7 +5340,7 @@ func TestDiscoverNetweaverABAP(t *testing.T) {
 		executor: fakeCommandExecutor{
 			params: []commandlineexecutor.Params{{
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/tmp/r3trans/tmp.log"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/run/google-cloud-sap-agent/r3trans/out/tmp.log"},
 			}},
 			results: []commandlineexecutor.Result{{
 				Error: errors.New("test error"),
@@ -5371,7 +5356,7 @@ func TestDiscoverNetweaverABAP(t *testing.T) {
 		executor: fakeCommandExecutor{
 			params: []commandlineexecutor.Params{{
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/tmp/r3trans/tmp.log"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/run/google-cloud-sap-agent/r3trans/out/tmp.log"},
 			}},
 			results: []commandlineexecutor.Result{{
 				StdOut: `This is R3trans version 6.26 (release 753 - 17.01.22 - 17:53:42 ).
@@ -5381,7 +5366,6 @@ func TestDiscoverNetweaverABAP(t *testing.T) {
 		},
 		testFilesystem: &fakefs.FileSystem{
 			MkDirErr:     []error{nil},
-			ChmodErr:     []error{nil},
 			RemoveAllErr: []error{nil},
 			ReadFileResp: [][]byte{[]byte{}},
 			ReadFileErr:  []error{nil},
@@ -5396,7 +5380,7 @@ func TestDiscoverNetweaverABAP(t *testing.T) {
 		executor: fakeCommandExecutor{
 			params: []commandlineexecutor.Params{{
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/tmp/r3trans/tmp.log"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/run/google-cloud-sap-agent/r3trans/out/tmp.log"},
 			}},
 			results: []commandlineexecutor.Result{{
 				StdOut: `This is R3trans version 6.26 (release 753 - 17.01.22 - 17:53:42 ).
@@ -5406,7 +5390,6 @@ func TestDiscoverNetweaverABAP(t *testing.T) {
 		},
 		testFilesystem: &fakefs.FileSystem{
 			MkDirErr:     []error{nil},
-			ChmodErr:     []error{nil},
 			CreateResp:   []*os.File{nil},
 			CreateErr:    []error{errors.New("test error")},
 			RemoveAllErr: []error{nil},
@@ -5423,7 +5406,7 @@ func TestDiscoverNetweaverABAP(t *testing.T) {
 		executor: fakeCommandExecutor{
 			params: []commandlineexecutor.Params{{
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/tmp/r3trans/tmp.log"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/run/google-cloud-sap-agent/r3trans/out/tmp.log"},
 			}},
 			results: []commandlineexecutor.Result{{
 				StdOut: `This is R3trans version 6.26 (release 753 - 17.01.22 - 17:53:42 ).
@@ -5433,7 +5416,6 @@ func TestDiscoverNetweaverABAP(t *testing.T) {
 		},
 		testFilesystem: &fakefs.FileSystem{
 			MkDirErr:              []error{nil},
-			ChmodErr:              []error{nil},
 			CreateResp:            []*os.File{{}},
 			CreateErr:             []error{nil},
 			WriteStringToFileResp: []int{0},
@@ -5452,10 +5434,10 @@ func TestDiscoverNetweaverABAP(t *testing.T) {
 		executor: fakeCommandExecutor{
 			params: []commandlineexecutor.Params{{
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/tmp/r3trans/tmp.log"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/run/google-cloud-sap-agent/r3trans/out/tmp.log"},
 			}, {
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-w", "/tmp/r3trans/output.txt", "/tmp/r3trans/export_products.ctl"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-w", "/run/google-cloud-sap-agent/r3trans/out/output.txt", "/run/google-cloud-sap-agent/r3trans/export_products.ctl"},
 			}},
 			results: []commandlineexecutor.Result{{
 				StdOut: `This is R3trans version 6.26 (release 753 - 17.01.22 - 17:53:42 ).
@@ -5467,7 +5449,6 @@ func TestDiscoverNetweaverABAP(t *testing.T) {
 		},
 		testFilesystem: &fakefs.FileSystem{
 			MkDirErr:              []error{nil},
-			ChmodErr:              []error{nil},
 			CreateResp:            []*os.File{{}},
 			CreateErr:             []error{nil},
 			WriteStringToFileResp: []int{0},
@@ -5486,13 +5467,13 @@ func TestDiscoverNetweaverABAP(t *testing.T) {
 		executor: fakeCommandExecutor{
 			params: []commandlineexecutor.Params{{
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/tmp/r3trans/tmp.log"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-d", "-w", "/run/google-cloud-sap-agent/r3trans/out/tmp.log"},
 			}, {
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-w", "/tmp/r3trans/output.txt", "/tmp/r3trans/export_products.ctl"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-w", "/run/google-cloud-sap-agent/r3trans/out/output.txt", "/run/google-cloud-sap-agent/r3trans/export_products.ctl"},
 			}, {
 				Executable: "sudo",
-				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-w", "/tmp/r3trans/output.txt", "-v", "-l", "/tmp/r3trans/export_products.dat"},
+				Args:       []string{"-i", "-u", "abcadm", "R3trans", "-w", "/run/google-cloud-sap-agent/r3trans/out/output.txt", "-v", "-l", "/run/google-cloud-sap-agent/r3trans/out/export_products.dat"},
 			}},
 			results: []commandlineexecutor.Result{{
 				StdOut: `This is R3trans version 6.26 (release 753 - 17.01.22 - 17:53:42 ).

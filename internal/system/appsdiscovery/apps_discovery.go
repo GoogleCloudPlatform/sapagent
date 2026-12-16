@@ -51,29 +51,33 @@ var (
 )
 
 const (
-	haNodes              = "HANodes:"
-	r3transSuccessResult = "R3trans finished (0000)"
-	r3transTmpFolder     = "/tmp/r3trans/"
-	tmpControlFilePath   = r3transTmpFolder + "export_products.ctl"
-	r3transOutputPath    = r3transTmpFolder + "output.txt"
-	profileDBIDNameKey   = "dbid"
-	profileDBMSNameKey   = "dbms/name"
-	profileDBMSTypeKey   = "dbms/type"
-	profileDBHostKey     = "SAPDBHOST"
-	profileJ2EEDBNameKey = "j2ee/dbname"
-	profileDBSHDBNameKey = "dbs/hdb/dbname"
-	maxDBName            = "ada"
-	db2DBName            = "db2"
-	db4DBName            = "db4"
-	db6DBName            = "db6"
-	hanaDBName           = "hdb"
-	sqlServerName        = "mss"
-	oracleName           = "ora"
-	sybaseASEName        = "syb"
-	dataPathName         = "basepath_datavolumes"
-	logPathName          = "basepath_logvolumes"
-	logBackupPathName    = "basepath_logbackup"
-	hanaConfigDir        = "/usr/sap/%s/SYS/global/hdb/custom/config"
+	haNodes               = "HANodes:"
+	r3transSuccessResult  = "R3trans finished (0000)"
+	defaultR3transBaseDir = "/run/google-cloud-sap-agent"
+	r3transOutSubdir      = "out"
+	r3transControlFile    = "export_products.ctl"
+	r3transDataFile       = "export_products.dat"
+	r3transOutputFile     = "output.txt"
+	r3transTmpLogFile     = "tmp.log"
+	maxR3transOutputBytes = 10 << 20 // 10 MiB
+	profileDBIDNameKey    = "dbid"
+	profileDBMSNameKey    = "dbms/name"
+	profileDBMSTypeKey    = "dbms/type"
+	profileDBHostKey      = "SAPDBHOST"
+	profileJ2EEDBNameKey  = "j2ee/dbname"
+	profileDBSHDBNameKey  = "dbs/hdb/dbname"
+	maxDBName             = "ada"
+	db2DBName             = "db2"
+	db4DBName             = "db4"
+	db6DBName             = "db6"
+	hanaDBName            = "hdb"
+	sqlServerName         = "mss"
+	oracleName            = "ora"
+	sybaseASEName         = "syb"
+	dataPathName          = "basepath_datavolumes"
+	logPathName           = "basepath_logvolumes"
+	logBackupPathName     = "basepath_logbackup"
+	hanaConfigDir         = "/usr/sap/%s/SYS/global/hdb/custom/config"
 )
 
 type lsblkdevice struct {
@@ -94,6 +98,74 @@ type fileReader func(filename string) ([]byte, error)
 type SapDiscovery struct {
 	Execute    commandlineexecutor.Execute
 	FileSystem filesystem.FileSystem
+
+	// Optional unexported test seam; empty defaults to defaultR3transBaseDir.
+	r3transBaseDir string
+}
+
+type r3transWorkspace interface {
+	ControlFilePath() string
+	TmpLogPath() string
+	DataFilePath() string
+	OutputPath() string
+	WriteControlFile(contents string) error
+	ReadOutput() ([]byte, error)
+	Cleanup() error
+}
+
+type fakeR3transWorkspace struct {
+	fs              filesystem.FileSystem
+	workDir         string
+	controlFilePath string
+	tmpLogPath      string
+	dataFilePath    string
+	outputPath      string
+}
+
+func (w *fakeR3transWorkspace) ControlFilePath() string { return w.controlFilePath }
+func (w *fakeR3transWorkspace) TmpLogPath() string      { return w.tmpLogPath }
+func (w *fakeR3transWorkspace) DataFilePath() string    { return w.dataFilePath }
+func (w *fakeR3transWorkspace) OutputPath() string      { return w.outputPath }
+
+func (w *fakeR3transWorkspace) WriteControlFile(contents string) error {
+	file, err := w.fs.Create(w.controlFilePath)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = w.fs.WriteStringToFile(file, contents)
+	return err
+}
+
+func (w *fakeR3transWorkspace) ReadOutput() ([]byte, error) {
+	return w.fs.ReadFile(w.outputPath)
+}
+
+func (w *fakeR3transWorkspace) Cleanup() error {
+	return w.fs.RemoveAll(w.workDir)
+}
+
+func (d *SapDiscovery) newR3transWorkspace(ctx context.Context, sidAdm string) (r3transWorkspace, error) {
+	baseDir := d.r3transBaseDir
+	if baseDir == "" {
+		baseDir = defaultR3transBaseDir
+	}
+	if isRealFileSystem(d.FileSystem) {
+		return newRealR3transWorkspace(ctx, baseDir, sidAdm, d.Execute)
+	}
+	workDir := filepath.Join(baseDir, "r3trans")
+	if err := d.FileSystem.MkdirAll(workDir, 0750); err != nil {
+		return nil, fmt.Errorf("creating r3trans working directory: %w", err)
+	}
+	outDir := filepath.Join(workDir, r3transOutSubdir)
+	return &fakeR3transWorkspace{
+		fs:              d.FileSystem,
+		workDir:         workDir,
+		controlFilePath: filepath.Join(workDir, r3transControlFile),
+		tmpLogPath:      filepath.Join(outDir, r3transTmpLogFile),
+		dataFilePath:    filepath.Join(outDir, r3transDataFile),
+		outputPath:      filepath.Join(outDir, r3transOutputFile),
+	}, nil
 }
 
 // SapSystemDetails contains information about an ASP system running on the current host.
@@ -805,20 +877,23 @@ func parseSCALine(l string) *spb.SapDiscovery_WorkloadProperties_SoftwareCompone
 }
 
 func (d *SapDiscovery) discoverNetweaverABAP(ctx context.Context, app *sappb.SAPInstance) (bool, *spb.SapDiscovery_WorkloadProperties, error) {
-	if err := d.FileSystem.MkdirAll(r3transTmpFolder, 0777); err != nil {
-		return false, nil, fmt.Errorf("error creating r3trans tmp folder: %v", err)
-	}
-	defer d.FileSystem.RemoveAll(r3transTmpFolder)
-	if err := d.FileSystem.Chmod(r3transTmpFolder, 0777); err != nil {
-		return false, nil, fmt.Errorf("error changing r3trans tmp folder permissions: %v", err)
-	}
 	sidLower := strings.ToLower(app.Sapsid)
 	sidAdm := fmt.Sprintf("%sadm", sidLower)
 
-	// First check if the db is responding
+	ws, err := d.newR3transWorkspace(ctx, sidAdm)
+	if err != nil {
+		return false, nil, fmt.Errorf("preparing r3trans working directory: %w", err)
+	}
+	defer func() {
+		if err := ws.Cleanup(); err != nil {
+			log.CtxLogger(ctx).Warnw("Error cleaning up r3trans working directory", "error", err)
+		}
+	}()
+
+	// First check if the db is responding.
 	params := commandlineexecutor.Params{
 		Executable: "sudo",
-		Args:       []string{"-i", "-u", sidAdm, "R3trans", "-d", "-w", r3transTmpFolder + "tmp.log"},
+		Args:       []string{"-i", "-u", sidAdm, "R3trans", "-d", "-w", ws.TmpLogPath()},
 	}
 	result := d.Execute(ctx, params)
 	log.CtxLogger(ctx).Debugw("R3trans result", "result", result)
@@ -831,47 +906,36 @@ func (d *SapDiscovery) discoverNetweaverABAP(ctx context.Context, app *sappb.SAP
 	}
 	log.CtxLogger(ctx).Debugw("DB appears good", "stdOut", result.StdOut)
 
-	// Now create the control file in /tmp
-	contents := `EXPORT
-	file='/tmp/r3trans/export_products.dat'
-	CLIENT=all
-	SELECT * FROM PRDVERS
-	SELECT * FROM CVERS`
-	file, err := d.FileSystem.Create(tmpControlFilePath)
-	if err != nil {
-		log.CtxLogger(ctx).Infow("Error creating control file", "error", err)
+	// Create the control file inside the root-owned working directory.
+	contents := fmt.Sprintf("EXPORT\n\tfile='%s'\n\tCLIENT=all\n\tSELECT * FROM PRDVERS\n\tSELECT * FROM CVERS", ws.DataFilePath())
+	if err := ws.WriteControlFile(contents); err != nil {
+		log.CtxLogger(ctx).Infow("Error creating or writing control file", "error", err)
 		return false, nil, err
 	}
-	defer file.Close()
-	if _, err = d.FileSystem.WriteStringToFile(file, contents); err != nil {
-		log.CtxLogger(ctx).Infow("Error writing control file", "error", err)
-		return false, nil, err
-	}
-
 	log.CtxLogger(ctx).Debugw("Control file created")
 
-	// Run R3trans with the control file
-	params.Args = []string{"-i", "-u", sidAdm, "R3trans", "-w", r3transOutputPath, tmpControlFilePath}
+	// Run R3trans with the control file.
+	params.Args = []string{"-i", "-u", sidAdm, "R3trans", "-w", ws.OutputPath(), ws.ControlFilePath()}
 	if result = d.Execute(ctx, params); result.Error != nil {
 		log.CtxLogger(ctx).Infow("Error running R3trans with control file", "error", result.Error)
 		return false, nil, result.Error
 	}
 
-	// Export the data
-	params.Args = []string{"-i", "-u", sidAdm, "R3trans", "-w", r3transOutputPath, "-v", "-l", r3transTmpFolder + "export_products.dat"}
+	// Export the data.
+	params.Args = []string{"-i", "-u", sidAdm, "R3trans", "-w", ws.OutputPath(), "-v", "-l", ws.DataFilePath()}
 	if result = d.Execute(ctx, params); result.Error != nil {
 		log.CtxLogger(ctx).Infow("Error exporting data", "error", result.Error)
 		return false, nil, result.Error
 	}
 	log.CtxLogger(ctx).Debugw("R3trans exported data", "stdOut", result.StdOut)
 
-	// Read output.txt
-	fileBytes, err := d.FileSystem.ReadFile(r3transOutputPath)
+	// Read output.txt without following symlinks or blocking on non-regular files.
+	fileBytes, err := ws.ReadOutput()
 	if err != nil {
-		log.CtxLogger(ctx).Infow("Error reading r3trans output file", "r3transOutputPath", r3transOutputPath, "error", err)
+		log.CtxLogger(ctx).Infow("Error reading r3trans output file", "outputPath", ws.OutputPath(), "error", err)
 		return false, nil, err
 	}
-	fileString := string(fileBytes[:])
+	fileString := string(fileBytes)
 	wlProps := parseR3transOutput(ctx, fileString)
 	log.CtxLogger(ctx).Infow("Workload Properties", "wlProps", prototext.Format(wlProps))
 
