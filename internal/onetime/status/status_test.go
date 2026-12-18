@@ -1657,6 +1657,267 @@ func TestHanaMonitoringMetricsStatus(t *testing.T) {
 	}
 }
 
+func TestHanaMonitoringMetricsStatusClosesDBHandles(t *testing.T) {
+	var handles []*databaseconnector.DBHandle
+	var gotParams []databaseconnector.Params
+
+	s := Status{
+		iamService: &iam.IAM{},
+		permissionsStatus: func(ctx context.Context, iamService permissions.IAMService, serviceName string, r *permissions.ResourceDetails) (map[string]bool, error) {
+			return map[string]bool{"monitoring.timeSeries.create": true}, nil
+		},
+		createDBHandle: func(ctx context.Context, p databaseconnector.Params) (*databaseconnector.DBHandle, error) {
+			gotParams = append(gotParams, p)
+			h, err := databaseconnector.NewGoDBHandle(ctx, databaseconnector.Params{
+				Username:        p.Username,
+				Password:        "dummy-password",
+				Host:            p.Host,
+				Port:            p.Port,
+				MaxOpenConns:    p.MaxOpenConns,
+				MaxIdleConns:    p.MaxIdleConns,
+				ConnMaxIdleTime: p.ConnMaxIdleTime,
+			})
+			if err != nil {
+				return nil, err
+			}
+			handles = append(handles, h)
+			return h, nil
+		},
+	}
+	cfg := &cpb.Configuration{
+		HanaMonitoringConfiguration: &cpb.HANAMonitoringConfiguration{
+			Enabled: true,
+			HanaInstances: []*cpb.HANAInstance{
+				{Name: "instance1", User: "user1", Host: "host1", Port: "30015", Password: "pw1"},
+				{Name: "instance2", User: "user2", Host: "host2", Port: "30015", Password: "pw2"},
+			},
+		},
+	}
+
+	got := s.hanaMonitoringMetricsStatus(context.Background(), cfg)
+	if got.GetFullyFunctional() != spb.State_SUCCESS_STATE {
+		t.Fatalf("hanaMonitoringMetricsStatus() FullyFunctional = %v, want %v (err: %s)", got.GetFullyFunctional(), spb.State_SUCCESS_STATE, got.GetErrorMessage())
+	}
+	if len(handles) != 2 {
+		t.Fatalf("created %d DB handles, want 2", len(handles))
+	}
+	for idx, h := range handles {
+		if err := h.Ping(context.Background()); err == nil || !strings.Contains(err.Error(), "database is closed") {
+			t.Errorf("handle[%d].Ping() = %v, want database closed error (DB handle was not closed)", idx, err)
+		}
+	}
+	for idx, p := range gotParams {
+		if p.MaxOpenConns != 1 || p.MaxIdleConns != -1 {
+			t.Errorf("params[%d] pool limits = (MaxOpenConns=%d, MaxIdleConns=%d), want (1, -1)", idx, p.MaxOpenConns, p.MaxIdleConns)
+		}
+		if p.PingSpec == nil || p.PingSpec.Timeout != hanaPingTimeout {
+			t.Errorf("params[%d].PingSpec = %+v, want Timeout=%v", idx, p.PingSpec, hanaPingTimeout)
+		}
+	}
+}
+
+func TestHanaMonitoringMetricsStatusUsesDaemonHealthCheck(t *testing.T) {
+	tests := []struct {
+		name              string
+		instance          *cpb.HANAInstance
+		healthCheck       HANAHealthCheckFunc
+		appsDiscovery     appsDiscoveryFunc
+		wantFunctional    spb.State
+		wantErrorContains string
+	}{
+		{
+			name:     "Connected",
+			instance: &cpb.HANAInstance{Name: "instance1", Host: "host1", User: "user1", Port: "30015"},
+			healthCheck: func(i *cpb.HANAInstance) (bool, bool, error) {
+				return true, true, nil
+			},
+			wantFunctional: spb.State_SUCCESS_STATE,
+		},
+		{
+			name:     "Disconnected",
+			instance: &cpb.HANAInstance{Name: "instance1", Host: "host1", User: "user1", Port: "30015"},
+			healthCheck: func(i *cpb.HANAInstance) (bool, bool, error) {
+				return false, true, errors.New("authentication failed")
+			},
+			wantFunctional:    spb.State_FAILURE_STATE,
+			wantErrorContains: "Failed to connect to HANA instances: instance1",
+		},
+		{
+			name:     "SecondaryPassiveLocalAllowed",
+			instance: &cpb.HANAInstance{Name: "instance1", Host: "localhost", User: "user1", Port: "30015", Sid: "HDB"},
+			healthCheck: func(i *cpb.HANAInstance) (bool, bool, error) {
+				return false, true, errors.New("connection refused")
+			},
+			appsDiscovery:  fakeSecondaryDiscovery,
+			wantFunctional: spb.State_SUCCESS_STATE,
+		},
+		{
+			name:     "InitialCheckInProgress",
+			instance: &cpb.HANAInstance{Name: "instance1", Host: "host1", User: "user1", Port: "30015"},
+			healthCheck: func(i *cpb.HANAInstance) (bool, bool, error) {
+				return false, false, nil
+			},
+			wantFunctional:    spb.State_UNSPECIFIED_STATE,
+			wantErrorContains: "connection check in progress",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			createCalled := false
+			s := Status{
+				iamService: &iam.IAM{},
+				permissionsStatus: func(ctx context.Context, iamService permissions.IAMService, serviceName string, r *permissions.ResourceDetails) (map[string]bool, error) {
+					return map[string]bool{"monitoring.timeSeries.create": true}, nil
+				},
+				createDBHandle: func(ctx context.Context, p databaseconnector.Params) (*databaseconnector.DBHandle, error) {
+					createCalled = true
+					return nil, errors.New("unexpected direct DB probe")
+				},
+				HANAHealthCheck: tc.healthCheck,
+				appsDiscovery:   tc.appsDiscovery,
+			}
+			cfg := &cpb.Configuration{
+				HanaMonitoringConfiguration: &cpb.HANAMonitoringConfiguration{
+					Enabled:       true,
+					HanaInstances: []*cpb.HANAInstance{tc.instance},
+				},
+			}
+
+			got := s.hanaMonitoringMetricsStatus(context.Background(), cfg)
+			if createCalled {
+				t.Error("createDBHandle was called despite HANAHealthCheck being configured")
+			}
+			if got.GetFullyFunctional() != tc.wantFunctional {
+				t.Errorf("FullyFunctional = %v, want %v (err: %s)", got.GetFullyFunctional(), tc.wantFunctional, got.GetErrorMessage())
+			}
+			if tc.wantErrorContains != "" && !strings.Contains(got.GetErrorMessage(), tc.wantErrorContains) {
+				t.Errorf("ErrorMessage = %q, want substring %q", got.GetErrorMessage(), tc.wantErrorContains)
+			}
+		})
+	}
+}
+
+func TestHanaMonitoringMetricsStatusAuthFailureBackoff(t *testing.T) {
+	probeCounts := map[string]int{}
+	s := Status{
+		iamService: &iam.IAM{},
+		permissionsStatus: func(ctx context.Context, iamService permissions.IAMService, serviceName string, r *permissions.ResourceDetails) (map[string]bool, error) {
+			return map[string]bool{"monitoring.timeSeries.create": true}, nil
+		},
+		createDBHandle: func(ctx context.Context, p databaseconnector.Params) (*databaseconnector.DBHandle, error) {
+			probeCounts[p.Host]++
+			if p.Host == "bad-auth-host" {
+				return nil, errors.New("SQL Error 10 - authentication failed")
+			}
+			return databaseconnector.NewGoDBHandle(ctx, databaseconnector.Params{
+				Username: p.Username,
+				Password: "dummy-password",
+				Host:     p.Host,
+				Port:     p.Port,
+			})
+		},
+	}
+	cfg := &cpb.Configuration{
+		HanaMonitoringConfiguration: &cpb.HANAMonitoringConfiguration{
+			Enabled: true,
+			HanaInstances: []*cpb.HANAInstance{
+				{Name: "bad-inst", User: "user1", Host: "bad-auth-host", Port: "30015", Password: "wrong"},
+				{Name: "good-inst", User: "user2", Host: "good-host", Port: "30015", Password: "right"},
+			},
+		},
+	}
+
+	// Simulate 3 consecutive 60-second status ticks.
+	for tick := 1; tick <= 3; tick++ {
+		got := s.hanaMonitoringMetricsStatus(context.Background(), cfg)
+		if got.GetFullyFunctional() != spb.State_FAILURE_STATE {
+			t.Fatalf("tick %d: FullyFunctional = %v, want %v", tick, got.GetFullyFunctional(), spb.State_FAILURE_STATE)
+		}
+		if !strings.Contains(got.GetErrorMessage(), "bad-inst") {
+			t.Errorf("tick %d: ErrorMessage = %q, want bad-inst", tick, got.GetErrorMessage())
+		}
+	}
+
+	if probeCounts["bad-auth-host"] != 1 {
+		t.Errorf("bad-auth-host probe count = %d, want 1 (must back off after auth error)", probeCounts["bad-auth-host"])
+	}
+	if probeCounts["good-host"] != 3 {
+		t.Errorf("good-host probe count = %d, want 3", probeCounts["good-host"])
+	}
+}
+
+func TestHanaMonitoringMetricsStatusHDBUserstoreKeyAuthBackoff(t *testing.T) {
+	probeCounts := map[string]int{}
+	s := Status{
+		iamService: &iam.IAM{},
+		permissionsStatus: func(ctx context.Context, iamService permissions.IAMService, serviceName string, r *permissions.ResourceDetails) (map[string]bool, error) {
+			return map[string]bool{"monitoring.timeSeries.create": true}, nil
+		},
+		createDBHandle: func(ctx context.Context, p databaseconnector.Params) (*databaseconnector.DBHandle, error) {
+			probeCounts[p.SID]++
+			if p.SID == "HDB" {
+				return nil, errors.New("command failed with exit code 332, stderr: * 332: user is locked; try again later SQLSTATE: 28000")
+			}
+			return databaseconnector.NewCMDDBHandle(p)
+		},
+	}
+	cfg := &cpb.Configuration{
+		HanaMonitoringConfiguration: &cpb.HANAMonitoringConfiguration{
+			Enabled: true,
+			HanaInstances: []*cpb.HANAInstance{
+				{Name: "shared-name", Sid: "HDB", HdbuserstoreKey: "MON_KEY"},
+				{Name: "shared-name", Sid: "PRD", HdbuserstoreKey: "MON_KEY"},
+			},
+		},
+	}
+
+	for tick := 1; tick <= 3; tick++ {
+		got := s.hanaMonitoringMetricsStatus(context.Background(), cfg)
+		if got.GetFullyFunctional() != spb.State_FAILURE_STATE {
+			t.Fatalf("tick %d: FullyFunctional = %v, want %v", tick, got.GetFullyFunctional(), spb.State_FAILURE_STATE)
+		}
+	}
+
+	if probeCounts["HDB"] != 1 {
+		t.Errorf("SID HDB probe count = %d, want 1 (must back off after hdbsql auth lockout)", probeCounts["HDB"])
+	}
+	if probeCounts["PRD"] != 3 {
+		t.Errorf("SID PRD probe count = %d, want 3 (must be disambiguated by SID)", probeCounts["PRD"])
+	}
+}
+
+func TestHanaMonitoringMetricsStatusSecondaryPassiveAuthErrorNotLatched(t *testing.T) {
+	s := Status{
+		iamService: &iam.IAM{},
+		permissionsStatus: func(ctx context.Context, iamService permissions.IAMService, serviceName string, r *permissions.ResourceDetails) (map[string]bool, error) {
+			return map[string]bool{"monitoring.timeSeries.create": true}, nil
+		},
+		createDBHandle: func(ctx context.Context, p databaseconnector.Params) (*databaseconnector.DBHandle, error) {
+			return nil, errors.New("SQL Error 10 - authentication failed")
+		},
+		appsDiscovery: fakeSecondaryDiscovery,
+	}
+	cfg := &cpb.Configuration{
+		HanaMonitoringConfiguration: &cpb.HANAMonitoringConfiguration{
+			Enabled: true,
+			HanaInstances: []*cpb.HANAInstance{
+				{Name: "secondary-local", User: "user1", Host: "localhost", Port: "30015", Sid: "HDB", Password: "pw"},
+			},
+		},
+	}
+
+	// Across multiple ticks, a local passive secondary must remain SUCCESS_STATE
+	// and not be latched into auth-failure suppression.
+	for tick := 1; tick <= 2; tick++ {
+		got := s.hanaMonitoringMetricsStatus(context.Background(), cfg)
+		if got.GetFullyFunctional() != spb.State_SUCCESS_STATE {
+			t.Fatalf("tick %d: FullyFunctional = %v, want %v (err: %s)", tick, got.GetFullyFunctional(), spb.State_SUCCESS_STATE, got.GetErrorMessage())
+		}
+	}
+}
+
 func TestWorkloadManagerStatus(t *testing.T) {
 	tests := []struct {
 		name   string

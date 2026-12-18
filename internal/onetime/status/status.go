@@ -30,6 +30,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"flag"
@@ -69,6 +70,7 @@ const (
 	fetchLatestVersionError = "Error: could not fetch latest version"
 	requiredScope           = "https://www.googleapis.com/auth/cloud-platform"
 	hostMetricsEndpoint     = "http://localhost:18181"
+	hanaPingTimeout         = 15 * time.Second
 	// Below outline the names of the services as defined in the iam permissions file.
 	hanaMonitoringLabel       = "HANA_MONITORING"
 	processMetricsLabel       = "PROCESS_METRICS"
@@ -122,6 +124,16 @@ type (
 	httpGetter  func(url string) (resp *http.Response, err error)
 	statFunc    func(name string) (os.FileInfo, error)
 	readDirFunc func(dirname string) ([]fs.FileInfo, error)
+
+	// HANAHealthCheckFunc reports the tracked connection health of a HANA instance
+	// from in-process HANA monitoring. known is false when the initial connection
+	// check has not yet completed.
+	HANAHealthCheckFunc func(instance *cpb.HANAInstance) (connected bool, known bool, err error)
+
+	authFailureTracker struct {
+		mu     sync.Mutex
+		failed map[string]bool
+	}
 )
 
 // Status stores the status subcommand parameters.
@@ -132,6 +144,7 @@ type Status struct {
 	CloudProps            *iipb.CloudProperties
 	HeartbeatSpec         *heartbeat.Spec
 	WLMService            WLMInterface
+	HANAHealthCheck       HANAHealthCheckFunc
 
 	compact           bool
 	help              bool
@@ -152,6 +165,7 @@ type Status struct {
 	appsDiscovery     appsDiscoveryFunc
 	stat              statFunc
 	readDir           readDirFunc
+	authFailures      *authFailureTracker
 }
 
 // Name implements the subcommand interface for status.
@@ -604,6 +618,7 @@ func (s *Status) hanaMonitoringMetricsStatus(ctx context.Context, config *cpb.Co
 		return logCheckFailureAndReturnStatus(ctx, status, "IAM permissions not granted", spb.State_FAILURE_STATE)
 	}
 	var failedInstances []string
+	var pendingInstances []string
 	allSecretsGranted := true
 	for _, i := range config.GetHanaMonitoringConfiguration().GetHanaInstances() {
 		secretPermissions, secretAllGranted, err := s.checkSecretIfConfigured(ctx, i.GetSecretName())
@@ -613,7 +628,32 @@ func (s *Status) hanaMonitoringMetricsStatus(ctx context.Context, config *cpb.Co
 		status.IamPermissions = append(status.IamPermissions, secretPermissions...)
 		allSecretsGranted = allSecretsGranted && secretAllGranted
 
-		// Note: We ignore timeout params here.
+		if s.HANAHealthCheck != nil {
+			connected, known, err := s.HANAHealthCheck(i)
+			if !known {
+				log.CtxLogger(ctx).Infow("HANA Monitoring connection check in progress", "name", i.GetName(), "host", i.GetHost())
+				pendingInstances = append(pendingInstances, i.GetName())
+				continue
+			}
+			if !connected {
+				if isLocalHost(i.GetHost(), s.CloudProps.GetInstanceName()) && s.isSecondaryHANA(ctx, i.GetSid()) {
+					log.CtxLogger(ctx).Infow("HANA instance is secondary and in passive mode; connection failure is expected", "name", i.GetName(), "host", i.GetHost(), "error", err)
+					continue
+				}
+				log.CtxLogger(ctx).Errorw("HANA Monitoring instance is not connected", "name", i.GetName(), "error", err)
+				failedInstances = append(failedInstances, i.GetName())
+			}
+			continue
+		}
+
+		instanceKey := hanaInstanceKey(i)
+		if s.isAuthFailed(instanceKey) {
+			log.CtxLogger(ctx).Warnw("Skipping HANA connection probe after previous authentication error to prevent account lockout", "name", i.GetName())
+			failedInstances = append(failedInstances, i.GetName())
+			continue
+		}
+
+		// Use bounded pool settings and a per-call timeout for direct status probes.
 		dbp := databaseconnector.Params{
 			Username:       i.GetUser(),
 			Host:           i.GetHost(),
@@ -627,19 +667,31 @@ func (s *Status) hanaMonitoringMetricsStatus(ctx context.Context, config *cpb.Co
 			SID:            i.GetSid(),
 			GCEService:     s.gceService,
 			Project:        config.GetCloudProperties().GetProjectId(),
+			MaxOpenConns:   1,
+			MaxIdleConns:   -1,
 			PingSpec: &databaseconnector.PingSpec{
-				Timeout:    1 * time.Second,
+				Timeout:    hanaPingTimeout,
 				MaxRetries: 0,
 			},
 		}
-		if _, err := s.createDBHandle(ctx, dbp); err != nil {
+		handle, err := s.createDBHandle(ctx, dbp)
+		if err != nil {
 			if isLocalHost(i.GetHost(), s.CloudProps.GetInstanceName()) && s.isSecondaryHANA(ctx, i.GetSid()) {
 				log.CtxLogger(ctx).Infow("HANA instance is secondary and in passive mode; connection failure is expected", "name", i.GetName(), "host", i.GetHost(), "error", err.Error())
 				continue
 			}
+			if databaseconnector.IsAuthError(err) {
+				s.markAuthFailed(instanceKey)
+				log.CtxLogger(ctx).Errorw("Authentication error connecting to HANA database; suppressing further status probes to prevent account lockout", "name", i.GetName(), "error", err.Error())
+			}
 			log.CtxLogger(ctx).Errorw("Error connecting to database", "name", i.GetName(), "error", err.Error())
 			failedInstances = append(failedInstances, i.GetName())
 			continue
+		}
+		if handle != nil {
+			if closeErr := handle.Close(); closeErr != nil {
+				log.CtxLogger(ctx).Debugw("Error closing HANA DB handle", "name", i.GetName(), "error", closeErr)
+			}
 		}
 	}
 	if !allSecretsGranted {
@@ -648,8 +700,39 @@ func (s *Status) hanaMonitoringMetricsStatus(ctx context.Context, config *cpb.Co
 	if len(failedInstances) > 0 {
 		return logCheckFailureAndReturnStatus(ctx, status, fmt.Sprintf("Failed to connect to HANA instances: %s", strings.Join(failedInstances, ", ")), spb.State_FAILURE_STATE)
 	}
+	if len(pendingInstances) > 0 {
+		// FullyFunctional remains State_UNSPECIFIED_STATE until the initial connect completes.
+		status.ErrorMessage = fmt.Sprintf("HANA Monitoring connection check in progress for instances: %s", strings.Join(pendingInstances, ", "))
+		return status
+	}
 	status.FullyFunctional = spb.State_SUCCESS_STATE
 	return status
+}
+
+func hanaInstanceKey(i *cpb.HANAInstance) string {
+	sid := ""
+	if i.GetHdbuserstoreKey() != "" {
+		sid = i.GetSid()
+	}
+	return fmt.Sprintf("%s|%s:%s:%s|%s:%s", i.GetName(), i.GetHost(), i.GetUser(), i.GetPort(), sid, i.GetHdbuserstoreKey())
+}
+
+func (s *Status) isAuthFailed(key string) bool {
+	if s.authFailures == nil {
+		return false
+	}
+	s.authFailures.mu.Lock()
+	defer s.authFailures.mu.Unlock()
+	return s.authFailures.failed[key]
+}
+
+func (s *Status) markAuthFailed(key string) {
+	if s.authFailures == nil {
+		s.authFailures = &authFailureTracker{failed: make(map[string]bool)}
+	}
+	s.authFailures.mu.Lock()
+	defer s.authFailures.mu.Unlock()
+	s.authFailures.failed[key] = true
 }
 
 func isLocalHost(host, instanceName string) bool {

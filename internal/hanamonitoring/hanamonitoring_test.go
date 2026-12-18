@@ -647,7 +647,12 @@ func TestConnectToDatabases(t *testing.T) {
 					},
 				},
 			},
-			connectedDBs: map[string]bool{"fakeHost1:fakeUser1:fakePort1": true, "fakeHost2:fakeUser2:fakePort2": true, "fakeHost3:fakeUser3:fakePort3": true, "fakeHost4:fakeUser4:fakePort4": true},
+			connectedDBs: map[string]bool{
+				instanceHealthKey(&configpb.HANAInstance{User: "fakeUser1", Host: "fakeHost1", Port: "fakePort1"}): true,
+				instanceHealthKey(&configpb.HANAInstance{User: "fakeUser2", Host: "fakeHost2", Port: "fakePort2"}): true,
+				instanceHealthKey(&configpb.HANAInstance{User: "fakeUser3", Host: "fakeHost3", Port: "fakePort3"}): true,
+				instanceHealthKey(&configpb.HANAInstance{User: "fakeUser4", Host: "fakeHost4", Port: "fakePort4"}): true,
+			},
 			authErrorDBs: make(map[string]bool),
 			want:         0,
 		},
@@ -703,8 +708,10 @@ func TestConnectToDatabases(t *testing.T) {
 				},
 			},
 			connectedDBs: make(map[string]bool),
-			authErrorDBs: map[string]bool{"fakeHost:fakeUser:fakePort": true},
-			want:         0,
+			authErrorDBs: map[string]bool{
+				instanceHealthKey(&configpb.HANAInstance{User: "fakeUser", Host: "fakeHost", Port: "fakePort"}): true,
+			},
+			want: 0,
 		},
 		{
 			name: "ConnectFailsSecretNameOverride",
@@ -775,6 +782,22 @@ func TestConnectToDatabases(t *testing.T) {
 			connectedDBs: make(map[string]bool),
 			authErrorDBs: make(map[string]bool),
 			want:         3,
+		},
+		{
+			name: "ConnectMultipleHDBUserstoreKeysWithoutHostUserPort",
+			params: Parameters{
+				Config: &configpb.Configuration{
+					HanaMonitoringConfiguration: &configpb.HANAMonitoringConfiguration{
+						HanaInstances: []*configpb.HANAInstance{
+							{Name: "inst1", Sid: "HDB", HdbuserstoreKey: "KEY1"},
+							{Name: "inst2", Sid: "PRD", HdbuserstoreKey: "KEY2"},
+						},
+					},
+				},
+			},
+			connectedDBs: make(map[string]bool),
+			authErrorDBs: make(map[string]bool),
+			want:         2,
 		},
 		{
 			name: "ConnectViaHDBUserstoreKeyFailsNoSID",
@@ -1234,5 +1257,276 @@ func TestCollectExpiementalMetrics(t *testing.T) {
 				t.Errorf("collectExpiementalMetrics(%v) = %v, want: %v", tc.params, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestHealthTrackerLifecycle(t *testing.T) {
+	var nilTracker *HealthTracker
+	instA := &configpb.HANAInstance{Name: "hana-a", Host: "host-a", User: "user-a", Port: "30015"}
+	instB := &configpb.HANAInstance{Name: "hana-b", Sid: "HDB", HdbuserstoreKey: "KEY_B"}
+	instC := &configpb.HANAInstance{Name: "hana-c", Sid: "PRD", HdbuserstoreKey: "KEY_C"}
+
+	if connected, known, err := nilTracker.InstanceHealth(instA); connected || known || err != nil {
+		t.Errorf("nilTracker.InstanceHealth() = (%v, %v, %v), want (false, false, nil)", connected, known, err)
+	}
+
+	tracker := NewHealthTracker()
+	if connected, known, err := tracker.InstanceHealth(instA); connected || known || err != nil {
+		t.Errorf("initial InstanceHealth() = (%v, %v, %v), want (false, false, nil)", connected, known, err)
+	}
+
+	tracker.SetConnected(instA)
+	if connected, known, err := tracker.InstanceHealth(instA); !connected || !known || err != nil {
+		t.Errorf("after SetConnected InstanceHealth() = (%v, %v, %v), want (true, true, nil)", connected, known, err)
+	}
+
+	connErr := errors.New("connection lost")
+	tracker.SetError(instA, connErr)
+	if connected, known, err := tracker.InstanceHealth(instA); connected || !known || !errors.Is(err, connErr) {
+		t.Errorf("after SetError InstanceHealth() = (%v, %v, %v), want (false, true, %v)", connected, known, err, connErr)
+	}
+
+	authErr := errors.New("authentication failed")
+	tracker.SetError(instB, authErr)
+	tracker.SetConnected(instC)
+	if connected, known, err := tracker.InstanceHealth(instB); connected || !known || !errors.Is(err, authErr) {
+		t.Errorf("instB InstanceHealth() = (%v, %v, %v), want (false, true, %v)", connected, known, err, authErr)
+	}
+	if connected, known, err := tracker.InstanceHealth(instC); !connected || !known || err != nil {
+		t.Errorf("instC InstanceHealth() = (%v, %v, %v), want (true, true, nil)", connected, known, err)
+	}
+
+	// Verify hdbuserstore_key instances sharing Name and Key are still disambiguated by Sid.
+	sameKeyHDB := &configpb.HANAInstance{Name: "shared", Sid: "HDB", HdbuserstoreKey: "MON"}
+	sameKeyPRD := &configpb.HANAInstance{Name: "shared", Sid: "PRD", HdbuserstoreKey: "MON"}
+	tracker.SetError(sameKeyHDB, authErr)
+	tracker.SetConnected(sameKeyPRD)
+	if connected, known, err := tracker.InstanceHealth(sameKeyHDB); connected || !known || !errors.Is(err, authErr) {
+		t.Errorf("sameKeyHDB InstanceHealth() = (%v, %v, %v), want (false, true, %v)", connected, known, err, authErr)
+	}
+	if connected, known, err := tracker.InstanceHealth(sameKeyPRD); !connected || !known || err != nil {
+		t.Errorf("sameKeyPRD InstanceHealth() = (%v, %v, %v), want (true, true, nil)", connected, known, err)
+	}
+
+	// Verify zero-value HealthTracker lazily initializes its map on SetConnected and SetError.
+	var zeroConnected HealthTracker
+	zeroConnected.SetConnected(instA)
+	if connected, known, err := zeroConnected.InstanceHealth(instA); !connected || !known || err != nil {
+		t.Errorf("zeroConnected.InstanceHealth() = (%v, %v, %v), want (true, true, nil)", connected, known, err)
+	}
+	var zeroErr HealthTracker
+	zeroErr.SetError(instA, connErr)
+	if connected, known, err := zeroErr.InstanceHealth(instA); connected || !known || !errors.Is(err, connErr) {
+		t.Errorf("zeroErr.InstanceHealth() = (%v, %v, %v), want (false, true, %v)", connected, known, err, connErr)
+	}
+}
+
+func TestHealthTrackerSurvivesInPlaceSIDMutation(t *testing.T) {
+	tracker := NewHealthTracker()
+	// Simulate config without SID as read from disk by status.go.
+	fromDisk := &configpb.HANAInstance{Name: "hana-1", Host: "host-1", User: "user-1", Port: "30015"}
+	// Simulate in-memory instance owned by hanamonitoring.
+	inMemory := &configpb.HANAInstance{Name: "hana-1", Host: "host-1", User: "user-1", Port: "30015"}
+
+	tracker.SetConnected(inMemory)
+	// Simulate submitQueriesToWorkerPool populating Sid via fetchSID.
+	inMemory.Sid = "HDB"
+	authErr := errors.New("SQL Error 10 - authentication failed")
+	tracker.SetError(inMemory, authErr)
+
+	connected, known, err := tracker.InstanceHealth(fromDisk)
+	if connected || !known || !errors.Is(err, authErr) {
+		t.Errorf("InstanceHealth(fromDisk) after SID mutation = (%v, %v, %v), want (false, true, %v)", connected, known, err, authErr)
+	}
+}
+
+func TestHealthTrackerUpdatedByConnectAndQuery(t *testing.T) {
+	instGood := &configpb.HANAInstance{Name: "good", Host: "host1", User: "user1", Port: "30015", Password: "pw"}
+	instBad := &configpb.HANAInstance{Name: "bad", Host: "host2", User: "user2", Port: "30015"}
+	tracker := NewHealthTracker()
+
+	params := Parameters{
+		Config: &configpb.Configuration{
+			HanaMonitoringConfiguration: &configpb.HANAMonitoringConfiguration{
+				HanaInstances: []*configpb.HANAInstance{instGood, instBad},
+			},
+		},
+		HealthTracker: tracker,
+	}
+	connectToDatabases(context.Background(), params, map[string]bool{}, map[string]bool{})
+
+	if connected, known, err := tracker.InstanceHealth(instGood); !connected || !known || err != nil {
+		t.Errorf("instGood InstanceHealth() = (%v, %v, %v), want (true, true, nil)", connected, known, err)
+	}
+	if connected, known, err := tracker.InstanceHealth(instBad); connected || !known || err == nil {
+		t.Errorf("instBad InstanceHealth() = (%v, %v, %v), want (false, true, non-nil err)", connected, known, err)
+	}
+
+	// Simulate subsequent query auth error on previously connected instance.
+	queryParams := defaultParams
+	queryParams.HealthTracker = tracker
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, _ = queryAndSend(ctx, queryOptions{
+		db: &database{
+			queryFunc: func(context.Context, string, commandlineexecutor.Execute) (*databaseconnector.QueryResults, error) {
+				return nil, errors.New("SQL Error 10 - authentication failed")
+			},
+			instance: instGood,
+		},
+		query:  defaultQuery,
+		params: queryParams,
+	})
+	if connected, known, err := tracker.InstanceHealth(instGood); connected || !known || err == nil {
+		t.Errorf("instGood InstanceHealth() after query auth error = (%v, %v, %v), want (false, true, non-nil err)", connected, known, err)
+	}
+}
+
+func TestQueryAndSendOnceUpdatesHealthTracker(t *testing.T) {
+	inst := &configpb.HANAInstance{Name: "hana-1", Sid: "HDB", HdbuserstoreKey: "KEY1"}
+	cmdHandle, err := databaseconnector.NewCMDDBHandle(databaseconnector.Params{
+		SID:        "HDB",
+		HDBUserKey: "KEY1",
+	})
+	if err != nil {
+		t.Fatalf("NewCMDDBHandle() unexpected error: %v", err)
+	}
+	query := &configpb.Query{
+		Name: "test_query",
+		Sql:  "SELECT 42 FROM DUMMY",
+		Columns: []*configpb.Column{
+			{Name: "col1", ValueType: configpb.ValueType_VALUE_INT64},
+		},
+	}
+
+	tracker := NewHealthTracker()
+	tracker.SetError(inst, errors.New("temporary disconnect"))
+	params := defaultParams
+	params.HealthTracker = tracker
+
+	// Successful query recovers health state back to connected.
+	okDB := &database{
+		instance: inst,
+		queryFunc: func(ctx context.Context, q string, _ commandlineexecutor.Execute) (*databaseconnector.QueryResults, error) {
+			return cmdHandle.Query(ctx, q, func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
+				return commandlineexecutor.Result{StdOut: "42"}
+			})
+		},
+	}
+	if _, _, err := queryAndSendOnce(context.Background(), okDB, query, params, map[timeSeriesKey]prevVal{}); err != nil {
+		t.Fatalf("queryAndSendOnce() unexpected error: %v", err)
+	}
+	if connected, known, err := tracker.InstanceHealth(inst); !connected || !known || err != nil {
+		t.Errorf("InstanceHealth() after successful query = (%v, %v, %v), want (true, true, nil)", connected, known, err)
+	}
+
+	// Row-scan / type mismatch error does NOT mark the instance disconnected.
+	badRowDB := &database{
+		instance: inst,
+		queryFunc: func(ctx context.Context, q string, _ commandlineexecutor.Execute) (*databaseconnector.QueryResults, error) {
+			return cmdHandle.Query(ctx, q, func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
+				return commandlineexecutor.Result{StdOut: "not-an-int"}
+			})
+		},
+	}
+	if _, _, err := queryAndSendOnce(context.Background(), badRowDB, query, params, map[timeSeriesKey]prevVal{}); err == nil {
+		t.Fatal("queryAndSendOnce() err = nil, want row parse error")
+	}
+	if connected, known, err := tracker.InstanceHealth(inst); !connected || !known || err != nil {
+		t.Errorf("InstanceHealth() after row parse error = (%v, %v, %v), want (true, true, nil)", connected, known, err)
+	}
+
+	// Single-query SQL error does NOT mark the instance disconnected.
+	sqlErrDB := &database{
+		instance: inst,
+		queryFunc: func(context.Context, string, commandlineexecutor.Execute) (*databaseconnector.QueryResults, error) {
+			return nil, errors.New("command failed with exit code 1, stderr: * 259: invalid table name")
+		},
+	}
+	if _, _, err := queryAndSendOnce(context.Background(), sqlErrDB, query, params, map[timeSeriesKey]prevVal{}); err == nil {
+		t.Fatal("queryAndSendOnce() err = nil, want SQL error")
+	}
+	if connected, known, err := tracker.InstanceHealth(inst); !connected || !known || err != nil {
+		t.Errorf("InstanceHealth() after non-connection SQL error = (%v, %v, %v), want (true, true, nil)", connected, known, err)
+	}
+
+	// Connection/transport failure marks the instance disconnected.
+	connErrDB := &database{
+		instance: inst,
+		queryFunc: func(context.Context, string, commandlineexecutor.Execute) (*databaseconnector.QueryResults, error) {
+			return nil, errors.New("dial tcp 127.0.0.1:30015: connect: connection refused")
+		},
+	}
+	if _, _, err := queryAndSendOnce(context.Background(), connErrDB, query, params, map[timeSeriesKey]prevVal{}); err == nil {
+		t.Fatal("queryAndSendOnce() err = nil, want connection error")
+	}
+	if connected, known, err := tracker.InstanceHealth(inst); connected || !known || err == nil {
+		t.Errorf("InstanceHealth() after connection error = (%v, %v, %v), want (false, true, non-nil err)", connected, known, err)
+	}
+}
+
+func TestFetchSID(t *testing.T) {
+	cmdHandle, err := databaseconnector.NewCMDDBHandle(databaseconnector.Params{
+		SID:        "HDB",
+		HDBUserKey: "KEY1",
+	})
+	if err != nil {
+		t.Fatalf("NewCMDDBHandle() unexpected error: %v", err)
+	}
+	db := &database{
+		queryFunc: func(ctx context.Context, q string, _ commandlineexecutor.Execute) (*databaseconnector.QueryResults, error) {
+			return cmdHandle.Query(ctx, q, func(context.Context, commandlineexecutor.Params) commandlineexecutor.Result {
+				return commandlineexecutor.Result{StdOut: `"HDB"`}
+			})
+		},
+	}
+
+	sid, err := fetchSID(context.Background(), db)
+	if err != nil {
+		t.Fatalf("fetchSID() unexpected error: %v", err)
+	}
+	if sid != "HDB" {
+		t.Errorf("fetchSID() = %q, want %q", sid, "HDB")
+	}
+}
+
+func TestCreateWorkerPoolKeepsRetryingUnconnectedInstances(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tracker := NewHealthTracker()
+	params := Parameters{
+		Config: &configpb.Configuration{
+			HanaMonitoringConfiguration: &configpb.HANAMonitoringConfiguration{
+				Enabled:          true,
+				ExecutionThreads: 1,
+				HanaInstances: []*configpb.HANAInstance{
+					// Missing credentials causes connectToDatabases to fail on each tick.
+					{Name: "unconnected", Host: "host1", User: "user1", Port: "30015"},
+				},
+			},
+		},
+		ConnectionRetryInterval: 5 * time.Millisecond,
+		HealthTracker:           tracker,
+	}
+
+	done := make(chan struct{})
+	go func() {
+		createWorkerPool(ctx, params)
+		close(done)
+	}()
+
+	// Must remain in the retry loop across multiple ticks rather than exiting early.
+	select {
+	case <-done:
+		t.Fatal("createWorkerPool exited early while an instance was still unconnected")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("createWorkerPool did not exit after context cancellation")
 	}
 }

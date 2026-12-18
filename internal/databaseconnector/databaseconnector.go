@@ -20,8 +20,10 @@ package databaseconnector
 import (
 	"context"
 	"database/sql"
+	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"regexp"
@@ -42,24 +44,34 @@ var (
 
 	// sidRegex matches a valid SAP system ID: three alphanumeric characters starting with a letter.
 	sidRegex = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9]{2}$`)
+
+	// hdbsqlAuthErrorRegex matches SAP HANA hdbsql stderr authentication and account-lockout
+	// error codes/messages corresponding to authErrorCodes (10, 332, 414, 415, 416).
+	hdbsqlAuthErrorRegex = regexp.MustCompile(`(?i)(\*\s*(10|332|414|415|416):|sql error\s+(10|332|414|415|416)\b|authentication failed|user is locked|user is forced to change password|user is deactivated)`)
+
+	// connErrorRegex matches transport and connection failure messages from go-hdb or hdbsql.
+	connErrorRegex = regexp.MustCompile(`(?i)(connection refused|connection reset|connection failed|cannot connect|broken pipe|communication link failure|no route to host|i/o timeout|deadline exceeded|database is closed)`)
 )
 
 type (
 	// Params is a struct which holds the information required for connecting to a database.
 	Params struct {
-		Username       string
-		Password       string
-		PasswordSecret string
-		Host           string
-		Port           string
-		HDBUserKey     string
-		SID            string
-		EnableSSL      bool
-		HostNameInCert string
-		RootCAFile     string
-		GCEService     gceInterface
-		Project        string
-		PingSpec       *PingSpec // Allows for testing a connection to a database.
+		Username        string
+		Password        string
+		PasswordSecret  string
+		Host            string
+		Port            string
+		HDBUserKey      string
+		SID             string
+		EnableSSL       bool
+		HostNameInCert  string
+		RootCAFile      string
+		GCEService      gceInterface
+		Project         string
+		PingSpec        *PingSpec     // Allows for testing a connection to a database.
+		MaxOpenConns    int           // Sets sql.DB.SetMaxOpenConns when > 0.
+		MaxIdleConns    int           // Sets sql.DB.SetMaxIdleConns when != 0 (negative disables idle pooling).
+		ConnMaxIdleTime time.Duration // Sets sql.DB.SetConnMaxIdleTime when > 0.
 	}
 
 	pingImpl func(ctx context.Context, db *DBHandle) error
@@ -70,13 +82,19 @@ type (
 	// PingSpec is a struct which holds values for establishing an open connection to a database.
 	PingSpec struct {
 		MaxRetries int           // The total number of ping attempts will be MaxRetries + 1.
-		Timeout    time.Duration // In practice, a timeout of at least 2 minutes is required for a successful connection to a database that is coming online.
+		Timeout    time.Duration // Governs both the per-attempt ping context deadline and the delay between retry attempts. In practice, a timeout of at least 2 minutes is required for a successful connection to a database that is coming online.
 		pingImpl   pingImpl
 	}
 
 	// gceInterface is the testable equivalent for gce.GCE for secret manager access.
 	gceInterface interface {
 		GetSecret(ctx context.Context, projectID, secretName string) (string, error)
+	}
+
+	poolLimiter interface {
+		SetMaxOpenConns(n int)
+		SetMaxIdleConns(n int)
+		SetConnMaxIdleTime(d time.Duration)
 	}
 
 	// CMDDBConnection stores connection information for querying via hdbsql command line.
@@ -125,7 +143,19 @@ func CreateDBHandle(ctx context.Context, p Params) (db *DBHandle, err error) {
 		return db, nil
 	}
 
+	success := false
+	defer func(h *DBHandle) {
+		if !success && h != nil {
+			if closeErr := h.Close(); closeErr != nil {
+				log.CtxLogger(ctx).Debugw("Error closing failed database handle", "error", closeErr)
+			}
+		}
+	}(db)
+
 	maxNumberOfPings := p.PingSpec.MaxRetries + 1
+	if maxNumberOfPings < 1 {
+		maxNumberOfPings = 1
+	}
 	for i := 0; i < maxNumberOfPings; i++ {
 		pingFunc := db.Ping
 		if p.PingSpec.pingImpl != nil {
@@ -133,11 +163,38 @@ func CreateDBHandle(ctx context.Context, p Params) (db *DBHandle, err error) {
 				return p.PingSpec.pingImpl(ctx, db)
 			}
 		}
-		if err = pingFunc(ctx); err == nil { // If NO error.
+		pingCtx := ctx
+		var cancel context.CancelFunc
+		if p.PingSpec.Timeout > 0 {
+			pingCtx, cancel = context.WithTimeout(ctx, p.PingSpec.Timeout)
+		}
+		err = pingFunc(pingCtx)
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil { // If NO error.
 			log.CtxLogger(ctx).Debugw("Database connection established successfully", "attempts", i+1)
+			success = true
 			return db, nil
 		}
-		time.Sleep(p.PingSpec.Timeout)
+		if IsAuthError(err) {
+			log.CtxLogger(ctx).Debugw("Database ping failed with authentication error, stopping retries", "attempts", i+1, "error", err)
+			return nil, err
+		}
+		if i < maxNumberOfPings-1 {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if p.PingSpec.Timeout > 0 {
+				timer := time.NewTimer(p.PingSpec.Timeout)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
+			}
+		}
 	}
 	return nil, err
 }
@@ -165,10 +222,23 @@ func NewGoDBHandle(ctx context.Context, p Params) (handle *DBHandle, err error) 
 	if err != nil {
 		return nil, sanitizeDBOpenError(err, p.Host, p.Password, dataSource)
 	}
+	applyPoolLimits(db, p)
 	return &DBHandle{
 		useCMD:      false,
 		goHDBHandle: db,
 	}, nil
+}
+
+func applyPoolLimits(db poolLimiter, p Params) {
+	if p.MaxOpenConns > 0 {
+		db.SetMaxOpenConns(p.MaxOpenConns)
+	}
+	if p.MaxIdleConns != 0 {
+		db.SetMaxIdleConns(p.MaxIdleConns)
+	}
+	if p.ConnMaxIdleTime > 0 {
+		db.SetConnMaxIdleTime(p.ConnMaxIdleTime)
+	}
 }
 
 // sanitizeDBOpenError strips credentials from database open errors while
@@ -449,10 +519,37 @@ func primitiveValue(token string) string {
 
 // IsAuthError returns true if the error is related to authentication, and false otherwise.
 func IsAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
 	if hdbError := asHdbError(err); hdbError != nil {
 		return isHdbErrorAuthRelated(*hdbError)
 	}
-	return false
+	return hdbsqlAuthErrorRegex.MatchString(err.Error())
+}
+
+// IsConnectionOrAuthError reports whether err indicates an authentication or
+// transport/connection failure rather than a query-level SQL or row-scan error.
+func IsConnectionOrAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if IsAuthError(err) {
+		return true
+	}
+	// A non-auth driver.DBError means HANA answered over a live authenticated
+	// connection and rejected a specific SQL statement (e.g., syntax or privilege).
+	if asHdbError(err) != nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, sql.ErrConnDone) || errors.Is(err, sqldriver.ErrBadConn) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return connErrorRegex.MatchString(err.Error())
 }
 
 // asHdbError returns the HDB error from the given error if it is an HDB error, and nil otherwise.

@@ -24,6 +24,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gammazero/workerpool"
@@ -89,6 +90,19 @@ type (
 		HRC                     hanaReplicationConfig
 		SystemDiscovery         system.SapSystemDiscoveryInterface
 		ConnectionRetryInterval time.Duration
+		HealthTracker           *HealthTracker
+	}
+
+	instanceHealth struct {
+		connected bool
+		err       error
+	}
+
+	// HealthTracker stores thread-safe per-instance HANA connection health state
+	// updated by HANA monitoring connect and query loops.
+	HealthTracker struct {
+		mu        sync.RWMutex
+		instances map[string]instanceHealth
 	}
 
 	// queryOptions holds parameters for the queryAndSend workflows.
@@ -117,6 +131,62 @@ type (
 		databases []*database
 	}
 )
+
+// NewHealthTracker creates a thread-safe HealthTracker for HANA monitoring instances.
+func NewHealthTracker() *HealthTracker {
+	return &HealthTracker{
+		instances: make(map[string]instanceHealth),
+	}
+}
+
+func instanceHealthKey(i *cpb.HANAInstance) string {
+	sid := ""
+	if i.GetHdbuserstoreKey() != "" {
+		sid = i.GetSid()
+	}
+	return fmt.Sprintf("%s|%s:%s:%s|%s:%s", i.GetName(), i.GetHost(), i.GetUser(), i.GetPort(), sid, i.GetHdbuserstoreKey())
+}
+
+// SetConnected marks the given HANA instance as connected and healthy.
+func (h *HealthTracker) SetConnected(i *cpb.HANAInstance) {
+	if h == nil || i == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.instances == nil {
+		h.instances = make(map[string]instanceHealth)
+	}
+	h.instances[instanceHealthKey(i)] = instanceHealth{connected: true}
+}
+
+// SetError marks the given HANA instance as disconnected/unhealthy with the given error.
+func (h *HealthTracker) SetError(i *cpb.HANAInstance, err error) {
+	if h == nil || i == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.instances == nil {
+		h.instances = make(map[string]instanceHealth)
+	}
+	h.instances[instanceHealthKey(i)] = instanceHealth{connected: false, err: err}
+}
+
+// InstanceHealth returns the latest tracked connection state for a HANA instance.
+// known is false when HANA monitoring has not yet recorded a connect or query result for the instance.
+func (h *HealthTracker) InstanceHealth(i *cpb.HANAInstance) (connected bool, known bool, err error) {
+	if h == nil || i == nil {
+		return false, false, nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	state, ok := h.instances[instanceHealthKey(i)]
+	if !ok {
+		return false, false, nil
+	}
+	return state.connected, true, state.err
+}
 
 // Start validates the configuration and creates the database connections.
 // Returns true if the query goroutine is started, and false otherwise.
@@ -175,7 +245,7 @@ func createWorkerPool(ctx context.Context, params Parameters) {
 	ticker := time.NewTicker(params.ConnectionRetryInterval)
 	connectedDBs := map[string]bool{}
 	for _, i := range params.Config.GetHanaMonitoringConfiguration().GetHanaInstances() {
-		connectedDBs[fmt.Sprintf("%s:%s:%s", i.GetHost(), i.GetUser(), i.GetPort())] = false
+		connectedDBs[instanceHealthKey(i)] = false
 	}
 	authErrorDBs := map[string]bool{}
 	wp := workerpool.New(int(params.Config.GetHanaMonitoringConfiguration().GetExecutionThreads()))
@@ -400,8 +470,12 @@ func queryAndSendOnce(ctx context.Context, db *database, query *cpb.Query, param
 	rows, cols, err := queryDatabase(ctx, db.queryFunc, query)
 	responseTime := time.Since(queryStartTime).Milliseconds()
 	if err != nil {
+		if databaseconnector.IsConnectionOrAuthError(err) {
+			params.HealthTracker.SetError(db.instance, err)
+		}
 		return 0, 0, err
 	}
+	defer rows.Close()
 	log.CtxLogger(ctx).Infow("Successfully executed: ", "query", query.GetName(), "host", db.instance.GetHost(), "user", db.instance.GetUser(), "port", db.instance.GetPort(), "response time", responseTime)
 	var metrics []*mrpb.TimeSeries
 	if params.Config.GetHanaMonitoringConfiguration().GetSendQueryResponseTime() {
@@ -413,6 +487,13 @@ func queryAndSendOnce(ctx context.Context, db *database, query *cpb.Query, param
 		}
 		metrics = append(metrics, createMetricsForRow(ctx, db.instance.GetName(), db.instance.GetSid(), query, cols, params, runningSum)...)
 	}
+	if err := rows.Err(); err != nil {
+		if databaseconnector.IsConnectionOrAuthError(err) {
+			params.HealthTracker.SetError(db.instance, err)
+		}
+		return 0, 0, err
+	}
+	params.HealthTracker.SetConnected(db.instance)
 	return cloudmonitoring.SendTimeSeries(ctx, metrics, params.TimeSeriesCreator, params.BackOffs, params.Config.GetCloudProperties().GetProjectId())
 }
 
@@ -464,10 +545,11 @@ func queryDatabase(ctx context.Context, queryFunc queryFunc, query *cpb.Query) (
 func connectToDatabases(ctx context.Context, params Parameters, connectedDBs map[string]bool, authErrorDBs map[string]bool) []*database {
 	var databases []*database
 	for _, i := range params.Config.GetHanaMonitoringConfiguration().GetHanaInstances() {
-		if connected, ok := connectedDBs[fmt.Sprintf("%s:%s:%s", i.GetHost(), i.GetUser(), i.GetPort())]; connected && ok {
+		key := instanceHealthKey(i)
+		if connected, ok := connectedDBs[key]; connected && ok {
 			continue
 		}
-		if _, ok := authErrorDBs[fmt.Sprintf("%s:%s:%s", i.GetHost(), i.GetUser(), i.GetPort())]; ok {
+		if _, ok := authErrorDBs[key]; ok {
 			log.CtxLogger(ctx).Debugw("Instance is misconfigured with wrong credentials, not retrying to connect to the instance", "name", i.GetName())
 			continue
 		}
@@ -500,13 +582,15 @@ func connectToDatabases(ctx context.Context, params Parameters, connectedDBs map
 		if err != nil {
 			log.CtxLogger(ctx).Errorw("Error connecting to database", "name", i.GetName(), "error", err.Error())
 			usagemetrics.Error(usagemetrics.HANAMonitoringCollectionFailure)
+			params.HealthTracker.SetError(i, err)
 			if databaseconnector.IsAuthError(err) {
-				authErrorDBs[fmt.Sprintf("%s:%s:%s", i.GetHost(), i.GetUser(), i.GetPort())] = true
+				authErrorDBs[key] = true
 				log.CtxLogger(ctx).Errorw("Auth error connecting to database, not retrying to connect to the instance", "name", i.GetName(), "error", err.Error())
 			}
 			continue
 		}
-		connectedDBs[fmt.Sprintf("%s:%s:%s", i.GetHost(), i.GetUser(), i.GetPort())] = true
+		connectedDBs[key] = true
+		params.HealthTracker.SetConnected(i)
 		databases = append(databases, &database{queryFunc: handle.Query, instance: i})
 	}
 	return databases
@@ -665,6 +749,7 @@ func fetchSID(ctx context.Context, db *database) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer rows.Close()
 	rows.Next()
 	var sid string
 	if err := rows.ReadRow(&sid); err != nil {

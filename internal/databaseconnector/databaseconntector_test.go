@@ -18,14 +18,19 @@ package databaseconnector
 
 import (
 	"context"
+	"database/sql"
+	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -495,6 +500,15 @@ func TestCreateDBHandleWithPing(t *testing.T) {
 			wantErr:         pingError,
 		},
 		{
+			name: "NegativeMaxRetriesClampedToOne",
+			spec: &PingSpec{
+				MaxRetries: -1,
+				pingImpl:   alwaysFail,
+			},
+			wantedPingCalls: 1,
+			wantErr:         pingError,
+		},
+		{
 			name: "AtMostMaxRetriesWhenPingFails",
 			spec: &PingSpec{
 				MaxRetries: 1,
@@ -583,6 +597,36 @@ func TestIsAuthError(t *testing.T) {
 			err:  &mockHdbError{mockString: "SQL Error 10 - authentication failed (statement no: 0)", mockInt: 10},
 			want: true,
 		},
+		{
+			name: "HDBSQLAuthError",
+			err:  errors.New("command failed with exit code 10, stderr: * 10: authentication failed SQLSTATE: 28000"),
+			want: true,
+		},
+		{
+			name: "HDBSQLUserLocked332",
+			err:  errors.New("command failed with exit code 332, stderr: * 332: user is locked; try again later SQLSTATE: 28000"),
+			want: true,
+		},
+		{
+			name: "HDBSQLForcedPasswordChange414",
+			err:  errors.New("command failed with exit code 414, stderr: * 414: user is forced to change password SQLSTATE: 28000"),
+			want: true,
+		},
+		{
+			name: "HDBSQLUserDeactivated415",
+			err:  errors.New("command failed with exit code 415, stderr: * 415: user is deactivated SQLSTATE: 28000"),
+			want: true,
+		},
+		{
+			name: "HDBSQLUserExpired416",
+			err:  errors.New("command failed with exit code 416, stderr: * 416: user is not valid SQLSTATE: 28000"),
+			want: true,
+		},
+		{
+			name: "HDBSQLNonAuthError",
+			err:  errors.New("command failed with exit code 1, stderr: * 2: general error: port 3320 unreachable"),
+			want: false,
+		},
 	}
 
 	for _, tc := range tests {
@@ -590,6 +634,83 @@ func TestIsAuthError(t *testing.T) {
 			got := IsAuthError(tc.err)
 			if got != tc.want {
 				t.Errorf("isAuthError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsConnectionOrAuthError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "NilError",
+			err:  nil,
+			want: false,
+		},
+		{
+			name: "AuthHDBError",
+			err:  &mockHdbError{mockString: "SQL Error 10 - authentication failed", mockInt: 10},
+			want: true,
+		},
+		{
+			name: "HDBSQLAuthError",
+			err:  errors.New("command failed with exit code 332, stderr: * 332: user is locked"),
+			want: true,
+		},
+		{
+			name: "NonAuthHDBQuerySQLError",
+			err:  &mockHdbError{mockString: "SQL Error 258 - insufficient privilege", mockInt: 258},
+			want: false,
+		},
+		{
+			name: "ContextDeadlineExceeded",
+			err:  fmt.Errorf("query timed out: %w", context.DeadlineExceeded),
+			want: true,
+		},
+		{
+			name: "IOEOF",
+			err:  fmt.Errorf("stream closed: %w", io.EOF),
+			want: true,
+		},
+		{
+			name: "IOUnexpectedEOF",
+			err:  fmt.Errorf("truncated: %w", io.ErrUnexpectedEOF),
+			want: true,
+		},
+		{
+			name: "SQLErrConnDone",
+			err:  fmt.Errorf("pool closed: %w", sql.ErrConnDone),
+			want: true,
+		},
+		{
+			name: "DriverErrBadConn",
+			err:  fmt.Errorf("driver error: %w", sqldriver.ErrBadConn),
+			want: true,
+		},
+		{
+			name: "NetError",
+			err:  &net.DNSError{Err: "no such host", Name: "hana.local"},
+			want: true,
+		},
+		{
+			name: "HDBSQLCannotConnect",
+			err:  errors.New("command failed with exit code 1, stderr: * -10709: Connection failed (RTE:[89006] System call 'connect' failed)"),
+			want: true,
+		},
+		{
+			name: "GenericQueryError",
+			err:  errors.New("no columns specified"),
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsConnectionOrAuthError(tc.err); got != tc.want {
+				t.Errorf("IsConnectionOrAuthError(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}
@@ -937,4 +1058,209 @@ func TestSanitizeDBOpenError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCreateDBHandlePingFailureClosesHandle(t *testing.T) {
+	pingErr := errors.New("connection refused")
+	var captured *DBHandle
+	p := Params{
+		Username: "foo",
+		Password: "bar",
+		Host:     "localhost",
+		Port:     "30015",
+		PingSpec: &PingSpec{
+			MaxRetries: 0,
+			pingImpl: func(ctx context.Context, db *DBHandle) error {
+				captured = db
+				return pingErr
+			},
+		},
+	}
+
+	got, err := CreateDBHandle(context.Background(), p)
+	if !errors.Is(err, pingErr) {
+		t.Fatalf("CreateDBHandle() err = %v, want %v", err, pingErr)
+	}
+	if got != nil {
+		t.Fatalf("CreateDBHandle() handle = %v, want nil", got)
+	}
+	if captured == nil {
+		t.Fatal("pingImpl was not invoked")
+	}
+	if pingAfterCloseErr := captured.Ping(context.Background()); pingAfterCloseErr == nil || !strings.Contains(pingAfterCloseErr.Error(), "database is closed") {
+		t.Errorf("captured.Ping() after failed CreateDBHandle = %v, want database closed error (handle leaked)", pingAfterCloseErr)
+	}
+}
+
+func TestCreateDBHandleStopsRetriesOnAuthError(t *testing.T) {
+	authErr := &mockHdbError{mockString: "SQL Error 10 - authentication failed (statement no: 0)", mockInt: 10}
+	var captured *DBHandle
+	pingCalls := 0
+	p := Params{
+		Username: "foo",
+		Password: "bar",
+		Host:     "localhost",
+		Port:     "30015",
+		PingSpec: &PingSpec{
+			MaxRetries: 3,
+			Timeout:    5 * time.Second,
+			pingImpl: func(ctx context.Context, db *DBHandle) error {
+				pingCalls++
+				captured = db
+				return authErr
+			},
+		},
+	}
+
+	got, err := CreateDBHandle(context.Background(), p)
+	if !errors.Is(err, authErr) {
+		t.Fatalf("CreateDBHandle() err = %v, want %v", err, authErr)
+	}
+	if got != nil {
+		t.Fatalf("CreateDBHandle() handle = %v, want nil", got)
+	}
+	if pingCalls != 1 {
+		t.Errorf("CreateDBHandle() pingCalls = %d, want 1 (must not retry auth errors)", pingCalls)
+	}
+	if pingAfterCloseErr := captured.Ping(context.Background()); pingAfterCloseErr == nil || !strings.Contains(pingAfterCloseErr.Error(), "database is closed") {
+		t.Errorf("captured.Ping() after auth failure = %v, want database closed error (handle leaked)", pingAfterCloseErr)
+	}
+}
+
+func TestCreateDBHandlePerPingDeadlineAndCancel(t *testing.T) {
+	t.Run("AppliesPerPingDeadline", func(t *testing.T) {
+		var sawDeadline bool
+		p := Params{
+			Username: "foo",
+			Password: "bar",
+			Host:     "localhost",
+			Port:     "30015",
+			PingSpec: &PingSpec{
+				MaxRetries: 0,
+				Timeout:    2 * time.Second,
+				pingImpl: func(ctx context.Context, db *DBHandle) error {
+					_, sawDeadline = ctx.Deadline()
+					return errors.New("transient ping failure")
+				},
+			},
+		}
+
+		start := time.Now()
+		_, err := CreateDBHandle(context.Background(), p)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("CreateDBHandle() err = nil, want error")
+		}
+		if !sawDeadline {
+			t.Error("pingImpl context had no deadline, want PingSpec.Timeout deadline")
+		}
+		if elapsed >= 1500*time.Millisecond {
+			t.Errorf("CreateDBHandle() elapsed = %v, want no trailing sleep after final attempt", elapsed)
+		}
+	})
+
+	t.Run("StopsOnContextCancelDuringRetryWait", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var captured *DBHandle
+		pingCalls := 0
+		p := Params{
+			Username: "foo",
+			Password: "bar",
+			Host:     "localhost",
+			Port:     "30015",
+			PingSpec: &PingSpec{
+				MaxRetries: 3,
+				Timeout:    5 * time.Second,
+				pingImpl: func(pingCtx context.Context, db *DBHandle) error {
+					pingCalls++
+					captured = db
+					cancel()
+					return errors.New("temporary failure")
+				},
+			},
+		}
+
+		_, err := CreateDBHandle(ctx, p)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("CreateDBHandle() err = %v, want %v", err, context.Canceled)
+		}
+		if pingCalls != 1 {
+			t.Errorf("CreateDBHandle() pingCalls = %d, want 1", pingCalls)
+		}
+		if pingAfterCloseErr := captured.Ping(context.Background()); pingAfterCloseErr == nil || !strings.Contains(pingAfterCloseErr.Error(), "database is closed") {
+			t.Errorf("captured.Ping() after canceled CreateDBHandle = %v, want database closed error", pingAfterCloseErr)
+		}
+	})
+}
+
+func TestNewGoDBHandlePoolLimits(t *testing.T) {
+	db, err := NewGoDBHandle(context.Background(), Params{
+		Username:        "foo",
+		Password:        "bar",
+		Host:            "localhost",
+		Port:            "30015",
+		MaxOpenConns:    1,
+		MaxIdleConns:    -1,
+		ConnMaxIdleTime: 30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewGoDBHandle() unexpected error: %v", err)
+	}
+	defer db.Close()
+
+	if got := db.goHDBHandle.Stats().MaxOpenConnections; got != 1 {
+		t.Errorf("db.goHDBHandle.Stats().MaxOpenConnections = %d, want 1", got)
+	}
+}
+
+type fakePoolLimiter struct {
+	openCalled     bool
+	openVal        int
+	idleCalled     bool
+	idleVal        int
+	idleTimeCalled bool
+	idleTimeVal    time.Duration
+}
+
+func (f *fakePoolLimiter) SetMaxOpenConns(n int) {
+	f.openCalled = true
+	f.openVal = n
+}
+
+func (f *fakePoolLimiter) SetMaxIdleConns(n int) {
+	f.idleCalled = true
+	f.idleVal = n
+}
+
+func (f *fakePoolLimiter) SetConnMaxIdleTime(d time.Duration) {
+	f.idleTimeCalled = true
+	f.idleTimeVal = d
+}
+
+func TestApplyPoolLimits(t *testing.T) {
+	t.Run("AppliesNonZeroLimits", func(t *testing.T) {
+		f := &fakePoolLimiter{}
+		applyPoolLimits(f, Params{
+			MaxOpenConns:    2,
+			MaxIdleConns:    -1,
+			ConnMaxIdleTime: 30 * time.Second,
+		})
+		if !f.openCalled || f.openVal != 2 {
+			t.Errorf("SetMaxOpenConns = (called=%v, val=%d), want (true, 2)", f.openCalled, f.openVal)
+		}
+		if !f.idleCalled || f.idleVal != -1 {
+			t.Errorf("SetMaxIdleConns = (called=%v, val=%d), want (true, -1)", f.idleCalled, f.idleVal)
+		}
+		if !f.idleTimeCalled || f.idleTimeVal != 30*time.Second {
+			t.Errorf("SetConnMaxIdleTime = (called=%v, val=%v), want (true, 30s)", f.idleTimeCalled, f.idleTimeVal)
+		}
+	})
+
+	t.Run("SkipsZeroLimits", func(t *testing.T) {
+		f := &fakePoolLimiter{}
+		applyPoolLimits(f, Params{})
+		if f.openCalled || f.idleCalled || f.idleTimeCalled {
+			t.Errorf("applyPoolLimits(zero) called setters: open=%v idle=%v idleTime=%v, want all false", f.openCalled, f.idleCalled, f.idleTimeCalled)
+		}
+	})
 }

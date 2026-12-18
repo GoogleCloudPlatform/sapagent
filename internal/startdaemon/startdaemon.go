@@ -449,7 +449,8 @@ func (d *Daemon) startServices(ctx context.Context, cancel context.CancelFunc, g
 		usagemetrics.Error(usagemetrics.MetricClientCreateFailure)
 		return
 	}
-	hanamonitoring.Start(hanaCtx, hanamonitoring.Parameters{
+	hanaHealthTracker := hanamonitoring.NewHealthTracker()
+	hanaMonitoringStarted := hanamonitoring.Start(hanaCtx, hanamonitoring.Parameters{
 		Config:                  d.config,
 		GCEService:              gceService,
 		BackOffs:                cloudmonitoring.NewDefaultBackOffIntervals(),
@@ -457,16 +458,21 @@ func (d *Daemon) startServices(ctx context.Context, cancel context.CancelFunc, g
 		HRC:                     sapdiscovery.HANAReplicationConfig,
 		SystemDiscovery:         systemDiscovery,
 		ConnectionRetryInterval: 300 * time.Second,
+		HealthTracker:           hanaHealthTracker,
 	})
 
 	// Start Status Collection
 	statusCtx := log.SetCtx(ctx, "context", "Status")
-	sp := StatusParams{&status.Status{
+	statusCmd := &status.Status{
 		ConfigFilePath: d.configFilePath,
 		CloudProps:     d.cloudProps,
 		WLMService:     wlmService,
-		Feature:        d.config.GetCollectionConfiguration().GetStatusFeatures()},
-		healthMonitor}
+		Feature:        d.config.GetCollectionConfiguration().GetStatusFeatures(),
+	}
+	if hanaMonitoringStarted {
+		statusCmd.HANAHealthCheck = hanaHealthTracker.InstanceHealth
+	}
+	sp := StatusParams{statusCmd, healthMonitor}
 	sp.startCollection(statusCtx)
 
 	waitForShutdown(ctx, shutdownch, cancel, restarting)
