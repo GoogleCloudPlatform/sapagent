@@ -21,13 +21,17 @@ import (
 	"encoding/xml"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/GoogleCloudPlatform/sapagent/internal/soap"
 	"github.com/GoogleCloudPlatform/workloadagentplatform/sharedlibraries/log"
 )
 
-// seenProcessList maps process names to system numbers running that process.
-var seenProcessList = make(map[string][]string)
+var (
+	seenProcessListMu sync.Mutex
+	// seenProcessList maps process names to system numbers running that process.
+	seenProcessList = make(map[string][]string)
+)
 
 type (
 	// Client implements sapcontrol calls supported for all sap instance types.
@@ -151,6 +155,8 @@ func (c Client) GetProcessList() ([]OSProcess, error) {
 	// and manually insert missing processes with gray status and pid -1.
 	processes := res.Processes
 	systemNumber := c.sn
+	seenProcessListMu.Lock()
+	defer seenProcessListMu.Unlock()
 	if seenProcessList == nil {
 		seenProcessList = make(map[string][]string)
 	}
@@ -162,11 +168,8 @@ func (c Client) GetProcessList() ([]OSProcess, error) {
 			seenProcessList[p.Name] = append(seenProcessList[p.Name], systemNumber)
 		}
 	}
-	for seenProcessName := range seenProcessList {
-		if _, ok := seenProcessList[seenProcessName]; !ok {
-			continue
-		}
-		if !slices.Contains(seenProcessList[seenProcessName], systemNumber) {
+	for seenProcessName, systemNumbers := range seenProcessList {
+		if !slices.Contains(systemNumbers, systemNumber) {
 			continue
 		}
 		if !slices.ContainsFunc(processes, func(p OSProcess) bool { return (p.Name == seenProcessName) }) {

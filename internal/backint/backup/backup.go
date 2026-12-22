@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"strconv"
@@ -166,10 +167,9 @@ func backup(ctx context.Context, config *bpb.BackintConfiguration, connectParams
 func backupFile(ctx context.Context, p parameters) string {
 	fileNameTrim := parse.TrimAndClean(p.fileName)
 	object := parse.CreateObjectPath(p.config, fileNameTrim, p.externalBackupID, p.extension)
-	metadata := p.config.GetMetadata()
-	if metadata == nil {
-		metadata = make(map[string]string)
-	}
+	cfgMetadata := p.config.GetMetadata()
+	metadata := make(map[string]string, len(cfgMetadata)+1)
+	maps.Copy(metadata, cfgMetadata)
 	metadata["X-Backup-Type"] = strings.ReplaceAll(p.fileType, "#", "")
 	log.CtxLogger(ctx).Infow("Backing up file", "fileType", p.fileType, "fileName", p.fileName, "obj", object, "fileSize", p.fileSize, "fileType", p.fileType, "storageClass", p.config.GetStorageClass().String(), "metadata", metadata)
 	if p.reader == nil {
