@@ -61,40 +61,49 @@ if [ "${COMPILE_PROTOS}" == "TRUE" ] && [ ! -d "workloadagentplatform" ]; then
     find workloadagentplatform/sharedprotos -type f -exec sed -i 's|"sharedprotos|"workloadagentplatform/sharedprotos|g' {} +
 fi
 
+TMP_DIR="$(mktemp -d)"
+cleanup() {
+  chmod -fR u+rwx "${TMP_DIR}" || :
+  rm -rf "${TMP_DIR}"
+}
+trap cleanup EXIT
+
 echo "**************  Getting go 1.25.8"
-curl -fsLOS https://go.dev/dl/go1.25.8.linux-amd64.tar.gz
+GO_ARCHIVE="${TMP_DIR}/go1.25.8.linux-amd64.tar.gz"
+curl -fsSLo "${GO_ARCHIVE}" https://go.dev/dl/go1.25.8.linux-amd64.tar.gz
 # Verify against official Go 1.25.8 SHA-256 from https://go.dev/dl/ (update alongside version bumps).
-echo "ceb5e041bbc3893846bd1614d76cb4681c91dadee579426cf21a63f2d7e03be6  go1.25.8.linux-amd64.tar.gz" | sha256sum -c -
-chmod -fR u+rwx /tmp/sapagent || :
-rm -fr /tmp/sapagent
-mkdir -p /tmp/sapagent
-tar -C /tmp/sapagent -xzf go1.25.8.linux-amd64.tar.gz
+echo "ceb5e041bbc3893846bd1614d76cb4681c91dadee579426cf21a63f2d7e03be6  ${GO_ARCHIVE}" | sha256sum -c -
+tar -C "${TMP_DIR}" -xzf "${GO_ARCHIVE}"
 
-export GOROOT=/tmp/sapagent/go
-export GOPATH=/tmp/sapagent/gopath
+export GOROOT="${TMP_DIR}/go"
+export GOPATH="${TMP_DIR}/gopath"
 mkdir -p "${GOPATH}"
-mkdir -p $GOROOT/.cache
-mkdir -p $GOROOT/pkg/mod
-export GOMODCACHE=$GOROOT/pkg/mod
-export GOCACHE=$GOROOT/.cache
-export GOBIN=$GOROOT/bin
+mkdir -p "${GOROOT}/.cache"
+mkdir -p "${GOROOT}/pkg/mod"
+export GOMODCACHE="${GOROOT}/pkg/mod"
+export GOCACHE="${GOROOT}/.cache"
+export GOBIN="${GOROOT}/bin"
 
-PATH=${GOBIN}:${GOROOT}/packages/bin:$PATH
+PATH="${GOBIN}:${GOROOT}/packages/bin:${PATH}"
 
 if [ "${COMPILE_PROTOS}" == "TRUE" ]; then
-  echo "**************  Getting unzip 5.51"
-  curl -sLOS https://oss.oracle.com/el4/unzip/unzip.tar
-  tar -C /tmp/sapagent -xf unzip.tar
-
   echo "**************  Getting protoc 28.2"
   pb_rel="https://github.com/protocolbuffers/protobuf/releases"
-  pb_dest="/tmp/sapagent/protobuf"
-  curl -sLOS ${pb_rel}/download/v28.2/protoc-28.2-linux-x86_64.zip
-  rm -fr "${pb_dest}"
+  pb_archive="${TMP_DIR}/protoc-28.2-linux-x86_64.zip"
+  pb_dest="${TMP_DIR}/protobuf"
+  curl -fsSLo "${pb_archive}" "${pb_rel}/download/v28.2/protoc-28.2-linux-x86_64.zip"
+  # Verify against official protoc 28.2 SHA-256 (update alongside version bumps).
+  echo "2febfd42b59ce93a28eb789019a470a3dd0449619bc04f84dad1333da261dec1  ${pb_archive}" | sha256sum -c -
   mkdir -p "${pb_dest}"
-  /tmp/sapagent/unzip -q protoc-28.2-linux-x86_64.zip -d "${pb_dest}"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q "${pb_archive}" -d "${pb_dest}"
+  else
+    python3 -m zipfile -e "${pb_archive}" "${pb_dest}"
+    chmod u+x "${pb_dest}/bin/protoc"
+  fi
+  PATH="${pb_dest}/bin:${PATH}"
 
-  go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+  go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
 
   echo "**************  Compiling protobufs"
   protoc --go_opt=paths=source_relative protos/**/*.proto workloadagentplatform/sharedprotos/**/*.proto --go_out=.

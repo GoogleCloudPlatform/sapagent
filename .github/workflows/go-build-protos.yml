@@ -11,16 +11,19 @@ on:
       - 'protos/**.proto'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-protos:
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
     - name: Set up Go
-      uses: actions/setup-go@v3
+      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
       with:
         go-version: '1.25.8'
 
@@ -38,12 +41,14 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     - name: Install Protoc
-      uses: arduino/setup-protoc@v3
+      uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+      with:
+        version: '28.2'
 
     - name: Install protoc-gen-go
       run: |
-        go install github.com/golang/protobuf/protoc-gen-go@latest
-        go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+        go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
+        go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
 
     - name: Compile protocol buffers
       run: |
@@ -63,10 +68,15 @@ jobs:
             git push
         fi
 
+  notify-failure:
+    needs: build-protos
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
     - name: Notify on failure
-      if: ${{ failure() }}
-      uses: cinotify/github-action@main
+      uses: cinotify/github-action@92a15ed24b17cce1bb185b985c0d463859c5b800 # v1.6.0
       with:
         to: 'sapagent-github-dev@google.com'
         subject: '[Failure] GitHub Agent for SAP Protocol Buffer Build and Commit failed'
-        body: 'There was a failure for the GitHub Agent for SAP workflow go-build-protos action.\n\n https://github.com/GoogleCloudPlatform/sapagent/actions/runs/${{ github.run_id }}/jobs/${{ github.job }}'
+        body: 'There was a failure for the GitHub Agent for SAP workflow go-build-protos action.\n\n https://github.com/GoogleCloudPlatform/sapagent/actions/runs/${{ github.run_id }}'
