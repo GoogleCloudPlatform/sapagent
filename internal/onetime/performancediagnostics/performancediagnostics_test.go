@@ -28,6 +28,8 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -415,7 +417,8 @@ func TestSetFlags(t *testing.T) {
 	flags := []string{
 		"type", "test-bucket", "backint-config-file", "output-bucket", "output-file-name",
 		"hyper-threading", "output-file-path", "frequency",
-		"total-points", "print-diff", "loglevel", "help", "h", "log-path",
+		"total-points", "fio-target-dir", "fio-file-size-gb", "fio-rate-limit",
+		"allow-live-hana-io", "print-diff", "loglevel", "help", "h", "log-path",
 	}
 	for _, flag := range flags {
 		got := fs.Lookup(flag)
@@ -432,6 +435,9 @@ func TestValidateParams(t *testing.T) {
 		wantErr             bool
 		wantFreq            int
 		wantTotalDataPoints int
+		wantFIOTargetDir    string
+		wantFIOFileSizeGB   int
+		wantFIORateLimit    string
 	}{
 		{
 			name: "InvalidType",
@@ -503,6 +509,9 @@ func TestValidateParams(t *testing.T) {
 			},
 			wantFreq:            minFrequency + 2,
 			wantTotalDataPoints: minTotalDataPoints + 2,
+			wantFIOTargetDir:    defaultFIOTargetDir,
+			wantFIOFileSizeGB:   defaultFIOFileSizeGB,
+			wantFIORateLimit:    defaultFIORateLimit,
 		},
 		{
 			name: "TestBucketPresent",
@@ -514,6 +523,9 @@ func TestValidateParams(t *testing.T) {
 			},
 			wantFreq:            minFrequency + 4,
 			wantTotalDataPoints: minTotalDataPoints + 1,
+			wantFIOTargetDir:    defaultFIOTargetDir,
+			wantFIOFileSizeGB:   defaultFIOFileSizeGB,
+			wantFIORateLimit:    defaultFIORateLimit,
 		},
 		{
 			name: "SuccessForIO",
@@ -522,6 +534,9 @@ func TestValidateParams(t *testing.T) {
 				OutputFilePath: "/tmp/path.txt",
 				OutputFileName: "test_bundle",
 			},
+			wantFIOTargetDir:  defaultFIOTargetDir,
+			wantFIOFileSizeGB: defaultFIOFileSizeGB,
+			wantFIORateLimit:  defaultFIORateLimit,
 		},
 		{
 			name: "SuccessForBackupAndIO",
@@ -531,6 +546,9 @@ func TestValidateParams(t *testing.T) {
 				OutputFilePath: "/tmp/path.txt",
 				OutputFileName: "test_bundle",
 			},
+			wantFIOTargetDir:  defaultFIOTargetDir,
+			wantFIOFileSizeGB: defaultFIOFileSizeGB,
+			wantFIORateLimit:  defaultFIORateLimit,
 		},
 		{
 			name: "SuccessForCompute",
@@ -541,6 +559,50 @@ func TestValidateParams(t *testing.T) {
 			},
 			wantFreq:            minFrequency + 1,
 			wantTotalDataPoints: minTotalDataPoints + 1,
+		},
+		{
+			name: "NegativeFIOFileSizeGB",
+			d: &Diagnose{
+				Type:          "io",
+				FIOFileSizeGB: -1,
+			},
+			wantErr: true,
+		},
+		{
+			name: "OverflowFIOFileSizeGB",
+			d: &Diagnose{
+				Type:          "io",
+				FIOFileSizeGB: 17179869184,
+			},
+			wantErr: true,
+		},
+		{
+			name: "InvalidFIORateLimit",
+			d: &Diagnose{
+				Type:         "io",
+				FIORateLimit: "250m --rw=write",
+			},
+			wantErr: true,
+		},
+		{
+			name: "InvalidFIOTargetDirColon",
+			d: &Diagnose{
+				Type:         "io",
+				FIOTargetDir: "/mnt/a:b",
+			},
+			wantErr: true,
+		},
+		{
+			name: "ValidFIOFlagsUnlimitedRate",
+			d: &Diagnose{
+				Type:          "io",
+				FIOTargetDir:  "/mnt/scratch",
+				FIOFileSizeGB: 25,
+				FIORateLimit:  "0",
+			},
+			wantFIOTargetDir:  "/mnt/scratch",
+			wantFIOFileSizeGB: 25,
+			wantFIORateLimit:  "0",
 		},
 	}
 
@@ -558,6 +620,15 @@ func TestValidateParams(t *testing.T) {
 			}
 			if !gotErr && tc.d.TotalDataPoints != tc.wantTotalDataPoints {
 				t.Errorf("validateParams(ctx), got total data points = %v, want = %v", tc.d.TotalDataPoints, tc.wantTotalDataPoints)
+			}
+			if !gotErr && tc.d.FIOTargetDir != tc.wantFIOTargetDir {
+				t.Errorf("validateParams(ctx) FIOTargetDir = %q, want %q", tc.d.FIOTargetDir, tc.wantFIOTargetDir)
+			}
+			if !gotErr && tc.d.FIOFileSizeGB != tc.wantFIOFileSizeGB {
+				t.Errorf("validateParams(ctx) FIOFileSizeGB = %d, want %d", tc.d.FIOFileSizeGB, tc.wantFIOFileSizeGB)
+			}
+			if !gotErr && tc.d.FIORateLimit != tc.wantFIORateLimit {
+				t.Errorf("validateParams(ctx) FIORateLimit = %q, want %q", tc.d.FIORateLimit, tc.wantFIORateLimit)
 			}
 		})
 	}
@@ -1224,54 +1295,402 @@ func TestRunPerfDiag(t *testing.T) {
 	}
 }
 
-func TestRunFIOCommands(t *testing.T) {
-	tests := []struct {
-		name    string
-		opts    *options
-		wantCnt int
-	}{
-		{
-			name: "ErrorCreatingDir",
-			opts: &options{
-				exec: fakeExecForErr,
-				fs: &fake.FileSystem{
-					MkDirErr: []error{fmt.Errorf("error")},
-				},
-			},
-			wantCnt: 1,
-		},
-		{
-			name: "ErrorExecutingCommand",
-			opts: &options{
-				exec: fakeExecForErr,
-				fs: &fake.FileSystem{
-					MkDirErr: []error{nil},
-				},
-			},
-			wantCnt: 4,
-		},
-		{
-			name: "Success",
-			opts: &options{
-				exec: fakeExecForSuccess,
-				fs:   fakeFileSystem(true),
-			},
-			wantCnt: 0,
-		},
-	}
+type fakeFIOTargetDir struct {
+	availBytes   uint64
+	totalBytes   uint64
+	diskSpaceErr error
+	leafUID      uint32
+	leafGID      uint32
+	tempDir      string
+	createErr    error
+	cleanupErr   error
+	cleanupCount int
+	closed       bool
+}
 
-	ctx := context.Background()
+func (f *fakeFIOTargetDir) Owner() (uint32, uint32) {
+	return f.leafUID, f.leafGID
+}
+
+func (f *fakeFIOTargetDir) DiskSpace() (uint64, uint64, error) {
+	return f.availBytes, f.totalBytes, f.diskSpaceErr
+}
+
+func (f *fakeFIOTargetDir) CreateTempDir() (string, func() error, error) {
+	if f.createErr != nil {
+		return "", nil, f.createErr
+	}
+	return f.tempDir, func() error {
+		f.cleanupCount++
+		return f.cleanupErr
+	}, nil
+}
+
+func (f *fakeFIOTargetDir) Close() error {
+	f.closed = true
+	return nil
+}
+
+func newFIOFakeFS() *fake.FileSystem {
+	return &fake.FileSystem{
+		MkDirErr:              []error{nil},
+		OpenFileResp:          []*os.File{{}, {}, {}, {}},
+		OpenFileErr:           []error{nil, nil, nil, nil},
+		WriteStringToFileResp: []int{0, 0, 0, 0},
+		WriteStringToFileErr:  []error{nil, nil, nil, nil},
+	}
+}
+
+func TestIsLiveHANAPath(t *testing.T) {
+	tests := []struct {
+		dir  string
+		want bool
+	}{
+		{"/hana/data", true},
+		{"/hana/data/PRD/mnt00001", true},
+		{"/hana/log/PRD", true},
+		{"/hana/shared", true},
+		{"/hana/data2", false},
+		{"/mnt/scratch", false},
+	}
+	for _, tc := range tests {
+		if got := isLiveHANAPath(tc.dir); got != tc.want {
+			t.Errorf("isLiveHANAPath(%q) = %v, want %v", tc.dir, got, tc.want)
+		}
+	}
+}
+
+func TestCheckFIODiskSpace(t *testing.T) {
+	tests := []struct {
+		name       string
+		fileSizeGB int
+		availBytes uint64
+		totalBytes uint64
+		statErr    error
+		wantErr    bool
+	}{
+		{name: "sufficient_space", fileSizeGB: 10, availBytes: 35 * bytesPerGiB, totalBytes: 50 * bytesPerGiB},
+		{name: "below_20gib_floor", fileSizeGB: 10, availBytes: 29 * bytesPerGiB, totalBytes: 50 * bytesPerGiB, wantErr: true},
+		{name: "below_20_percent_margin", fileSizeGB: 10, availBytes: 150 * bytesPerGiB, totalBytes: 1000 * bytesPerGiB, wantErr: true},
+		{name: "avail_less_than_file_size", fileSizeGB: 100, availBytes: 50 * bytesPerGiB, totalBytes: 500 * bytesPerGiB, wantErr: true},
+		{name: "overflow_file_size_rejected", fileSizeGB: 17179869184, availBytes: 500 * bytesPerGiB, totalBytes: 1000 * bytesPerGiB, wantErr: true},
+		{name: "statfs_error", fileSizeGB: 10, statErr: errors.New("statfs failed"), wantErr: true},
+	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			d := &Diagnose{
-				oteLogger: defaultOteLogger,
+			diskSpace := func() (uint64, uint64, error) {
+				return tc.availBytes, tc.totalBytes, tc.statErr
 			}
-			got := d.runFIOCommands(ctx, tc.opts)
-			if len(got) != tc.wantCnt {
-				t.Errorf("runFIOCommands(%v) returned an unexpected diff (-want +got): %d %d", tc.opts, len(got), tc.wantCnt)
+			err := checkFIODiskSpace("/hana/data", tc.fileSizeGB, diskSpace)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Errorf("checkFIODiskSpace(%q, %d) error = %v, want error = %v", "/hana/data", tc.fileSizeGB, err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestRunFIOCommands(t *testing.T) {
+	const fakeTempDir = "/mnt/scratch/.google-cloud-sap-agent-fio-test"
+	passthroughSymlinks := func(p string) (string, error) { return p, nil }
+	newDefaultTarget := func() *fakeFIOTargetDir {
+		return &fakeFIOTargetDir{
+			availBytes: 500 * bytesPerGiB,
+			totalBytes: 1000 * bytesPerGiB,
+			tempDir:    fakeTempDir,
+		}
+	}
+
+	tests := []struct {
+		name             string
+		d                *Diagnose
+		explicitIO       bool
+		euid             int
+		exec             commandlineexecutor.Execute
+		fs               *fake.FileSystem
+		openTargetErr    error
+		targetDir        *fakeFIOTargetDir
+		evalSymlinks     func(string) (string, error)
+		wantErrCount     int
+		wantExecCalls    int
+		wantExecutable   string
+		wantUser         string
+		wantCleanupCalls int
+		wantRateArg      string
+		wantFileSizeArg  string
+		wantFilenameArg  string
+		lookupUID        func(string) (*user.User, error)
+	}{
+		{
+			name:          "live_hana_blocked_explicit_io",
+			d:             &Diagnose{FIOTargetDir: "/hana/data"},
+			explicitIO:    true,
+			exec:          fakeExecForSuccess,
+			fs:            newFIOFakeFS(),
+			evalSymlinks:  passthroughSymlinks,
+			wantErrCount:  1,
+			wantExecCalls: 0,
+		},
+		{
+			name:          "live_hana_skipped_for_all",
+			d:             &Diagnose{FIOTargetDir: "/hana/data"},
+			explicitIO:    false,
+			exec:          fakeExecForSuccess,
+			fs:            newFIOFakeFS(),
+			evalSymlinks:  passthroughSymlinks,
+			wantErrCount:  0,
+			wantExecCalls: 0,
+		},
+		{
+			name:          "symlink_to_live_hana_blocked",
+			d:             &Diagnose{FIOTargetDir: "/tmp/link"},
+			explicitIO:    true,
+			exec:          fakeExecForSuccess,
+			fs:            newFIOFakeFS(),
+			evalSymlinks:  func(string) (string, error) { return "/hana/data/PRD", nil },
+			wantErrCount:  1,
+			wantExecCalls: 0,
+		},
+		{
+			name:          "unsafe_target_dir_rejected",
+			d:             &Diagnose{FIOTargetDir: "/mnt/unsafe"},
+			explicitIO:    true,
+			exec:          fakeExecForSuccess,
+			fs:            newFIOFakeFS(),
+			openTargetErr: errors.New("world-writable without sticky bit"),
+			evalSymlinks:  passthroughSymlinks,
+			wantErrCount:  1,
+			wantExecCalls: 0,
+		},
+		{
+			name:       "insufficient_disk_space_aborts",
+			d:          &Diagnose{FIOTargetDir: "/hana/data", FIOFileSizeGB: 100, AllowLiveHANAIO: true},
+			explicitIO: true,
+			exec:       fakeExecForSuccess,
+			fs:         newFIOFakeFS(),
+			targetDir: &fakeFIOTargetDir{
+				availBytes: 105 * bytesPerGiB,
+				totalBytes: 500 * bytesPerGiB,
+				tempDir:    fakeTempDir,
+			},
+			evalSymlinks:  passthroughSymlinks,
+			wantErrCount:  1,
+			wantExecCalls: 0,
+		},
+		{
+			name:             "fio_error_still_cleans_up",
+			d:                &Diagnose{FIOTargetDir: "/mnt/scratch"},
+			explicitIO:       true,
+			euid:             0,
+			exec:             fakeExecForErr,
+			fs:               &fake.FileSystem{MkDirErr: []error{nil}},
+			evalSymlinks:     passthroughSymlinks,
+			wantErrCount:     4,
+			wantExecCalls:    4,
+			wantExecutable:   "fio",
+			wantCleanupCalls: 1,
+			wantRateArg:      "--rate=250m",
+			wantFileSizeArg:  "--filesize=10G",
+			wantFilenameArg:  "--filename=" + filepath.Join(fakeTempDir, "testfile"),
+		},
+		{
+			name:       "cleanup_failure_returns_error",
+			d:          &Diagnose{FIOTargetDir: "/mnt/scratch"},
+			explicitIO: true,
+			euid:       0,
+			exec:       fakeExecForSuccess,
+			fs:         newFIOFakeFS(),
+			targetDir: &fakeFIOTargetDir{
+				availBytes: 500 * bytesPerGiB,
+				totalBytes: 1000 * bytesPerGiB,
+				tempDir:    fakeTempDir,
+				cleanupErr: errors.New("permission denied"),
+			},
+			evalSymlinks:     passthroughSymlinks,
+			wantErrCount:     1,
+			wantExecCalls:    4,
+			wantExecutable:   "fio",
+			wantCleanupCalls: 1,
+			wantRateArg:      "--rate=250m",
+			wantFileSizeArg:  "--filesize=10G",
+			wantFilenameArg:  "--filename=" + filepath.Join(fakeTempDir, "testfile"),
+		},
+		{
+			name:             "root_live_hana_opt_in_throttled",
+			d:                &Diagnose{FIOTargetDir: "/hana/data", FIOFileSizeGB: 10, FIORateLimit: "250m", AllowLiveHANAIO: true},
+			explicitIO:       true,
+			euid:             0,
+			exec:             fakeExecForSuccess,
+			fs:               newFIOFakeFS(),
+			evalSymlinks:     passthroughSymlinks,
+			wantErrCount:     0,
+			wantExecCalls:    4,
+			wantExecutable:   "fio",
+			wantCleanupCalls: 1,
+			wantRateArg:      "--rate=250m",
+			wantFileSizeArg:  "--filesize=10G",
+			wantFilenameArg:  "--filename=" + filepath.Join(fakeTempDir, "testfile"),
+		},
+		{
+			name:       "root_drops_privileges_for_non_root_hana_leaf",
+			d:          &Diagnose{FIOTargetDir: "/hana/data", FIOFileSizeGB: 10, FIORateLimit: "250m", AllowLiveHANAIO: true},
+			explicitIO: true,
+			euid:       0,
+			exec:       fakeExecForSuccess,
+			fs:         newFIOFakeFS(),
+			targetDir: &fakeFIOTargetDir{
+				availBytes: 500 * bytesPerGiB,
+				totalBytes: 1000 * bytesPerGiB,
+				leafUID:    1001,
+				leafGID:    1001,
+				tempDir:    fakeTempDir,
+			},
+			lookupUID:        func(uid string) (*user.User, error) { return &user.User{Uid: uid, Username: "hdbadm"}, nil },
+			evalSymlinks:     passthroughSymlinks,
+			wantErrCount:     0,
+			wantExecCalls:    4,
+			wantExecutable:   "fio",
+			wantUser:         "hdbadm",
+			wantCleanupCalls: 1,
+			wantRateArg:      "--rate=250m",
+			wantFileSizeArg:  "--filesize=10G",
+			wantFilenameArg:  "--filename=" + filepath.Join(fakeTempDir, "testfile"),
+		},
+		{
+			name:       "root_aborts_if_non_root_leaf_owner_unresolvable",
+			d:          &Diagnose{FIOTargetDir: "/hana/data", AllowLiveHANAIO: true},
+			explicitIO: true,
+			euid:       0,
+			exec:       fakeExecForErr,
+			fs:         newFIOFakeFS(),
+			targetDir: &fakeFIOTargetDir{
+				availBytes: 500 * bytesPerGiB,
+				totalBytes: 1000 * bytesPerGiB,
+				leafUID:    1001,
+				leafGID:    1001,
+				tempDir:    fakeTempDir,
+			},
+			lookupUID:     func(string) (*user.User, error) { return nil, errors.New("unknown uid") },
+			evalSymlinks:  passthroughSymlinks,
+			wantErrCount:  1,
+			wantExecCalls: 1, // getent fallback attempt
+		},
+		{
+			name:             "non_root_uses_sudo_unlimited_rate",
+			d:                &Diagnose{FIOTargetDir: "/mnt/scratch", FIOFileSizeGB: 25, FIORateLimit: "0"},
+			explicitIO:       true,
+			euid:             1000,
+			exec:             fakeExecForSuccess,
+			fs:               newFIOFakeFS(),
+			evalSymlinks:     passthroughSymlinks,
+			wantErrCount:     0,
+			wantExecCalls:    4,
+			wantExecutable:   "sudo",
+			wantCleanupCalls: 1,
+			wantRateArg:      "",
+			wantFileSizeArg:  "--filesize=25G",
+			wantFilenameArg:  "--filename=" + filepath.Join(fakeTempDir, "testfile"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			target := tc.targetDir
+			if target == nil {
+				target = newDefaultTarget()
+			}
+			var recordedParams []commandlineexecutor.Params
+			var openedTarget bool
+			opts := &options{
+				exec: func(ctx context.Context, p commandlineexecutor.Params) commandlineexecutor.Result {
+					recordedParams = append(recordedParams, p)
+					return tc.exec(ctx, p)
+				},
+				fs:           tc.fs,
+				evalSymlinks: tc.evalSymlinks,
+				geteuid:      func() int { return tc.euid },
+				lookupUID:    tc.lookupUID,
+				openFIOTargetDir: func(string, bool) (fioTargetDir, error) {
+					if tc.openTargetErr != nil {
+						return nil, tc.openTargetErr
+					}
+					openedTarget = true
+					return target, nil
+				},
+			}
+			tc.d.oteLogger = defaultOteLogger
+			got := tc.d.runFIOCommands(t.Context(), opts, tc.explicitIO)
+			if len(got) != tc.wantErrCount {
+				t.Errorf("runFIOCommands(explicitIO=%v) error count = %d (errors: %v), want %d", tc.explicitIO, len(got), got, tc.wantErrCount)
+			}
+			if len(recordedParams) != tc.wantExecCalls {
+				t.Errorf("runFIOCommands(explicitIO=%v) exec calls = %d, want %d", tc.explicitIO, len(recordedParams), tc.wantExecCalls)
+			}
+			if target.cleanupCount != tc.wantCleanupCalls {
+				t.Errorf("runFIOCommands(explicitIO=%v) cleanup calls = %d, want %d", tc.explicitIO, target.cleanupCount, tc.wantCleanupCalls)
+			}
+			if openedTarget && !target.closed {
+				t.Errorf("runFIOCommands(explicitIO=%v) did not close target directory handle", tc.explicitIO)
+			}
+			for i, p := range recordedParams {
+				if p.Executable == "getent" {
+					continue
+				}
+				if p.Executable != tc.wantExecutable {
+					t.Errorf("runFIOCommands(explicitIO=%v) exec call %d Executable = %q, want %q", tc.explicitIO, i, p.Executable, tc.wantExecutable)
+				}
+				if p.User != tc.wantUser {
+					t.Errorf("runFIOCommands(explicitIO=%v) exec call %d User = %q, want %q", tc.explicitIO, i, p.User, tc.wantUser)
+				}
+				if p.ArgsToSplit != "" {
+					t.Errorf("runFIOCommands(explicitIO=%v) exec call %d ArgsToSplit = %q, want empty", tc.explicitIO, i, p.ArgsToSplit)
+				}
+				if !slices.Contains(p.Args, tc.wantFilenameArg) || !slices.Contains(p.Args, tc.wantFileSizeArg) {
+					t.Errorf("runFIOCommands(explicitIO=%v) exec call %d Args = %v, want %q and %q", tc.explicitIO, i, p.Args, tc.wantFilenameArg, tc.wantFileSizeArg)
+				}
+				hasRate := slices.ContainsFunc(p.Args, func(a string) bool { return strings.HasPrefix(a, "--rate=") })
+				if tc.wantRateArg != "" && !slices.Contains(p.Args, tc.wantRateArg) {
+					t.Errorf("runFIOCommands(explicitIO=%v) exec call %d Args = %v, want %q", tc.explicitIO, i, p.Args, tc.wantRateArg)
+				}
+				if tc.wantRateArg == "" && hasRate {
+					t.Errorf("runFIOCommands(explicitIO=%v) exec call %d Args = %v, want no --rate flag", tc.explicitIO, i, p.Args)
+				}
+			}
+		})
+	}
+}
+
+func TestRunFIOCommandsCancelCleanup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	target := &fakeFIOTargetDir{
+		availBytes: 500 * bytesPerGiB,
+		totalBytes: 1000 * bytesPerGiB,
+		tempDir:    "/mnt/scratch/.google-cloud-sap-agent-fio-cancel",
+	}
+	var execCalls int
+	opts := &options{
+		exec: func(ctx context.Context, p commandlineexecutor.Params) commandlineexecutor.Result {
+			execCalls++
+			cancel()
+			return commandlineexecutor.Result{ExitCode: 130, Error: context.Canceled}
+		},
+		fs:               &fake.FileSystem{MkDirErr: []error{nil}},
+		evalSymlinks:     func(p string) (string, error) { return p, nil },
+		geteuid:          func() int { return 0 },
+		openFIOTargetDir: func(string, bool) (fioTargetDir, error) { return target, nil },
+	}
+	d := &Diagnose{FIOTargetDir: "/mnt/scratch", oteLogger: defaultOteLogger}
+
+	if got := d.runFIOCommands(ctx, opts, true); len(got) != 1 {
+		t.Errorf("runFIOCommands(canceled ctx) error count = %d (errors: %v), want 1", len(got), got)
+	}
+	if execCalls != 1 {
+		t.Errorf("runFIOCommands(canceled ctx) exec calls = %d, want 1", execCalls)
+	}
+	if target.cleanupCount != 1 || !target.closed {
+		t.Errorf("runFIOCommands(canceled ctx) cleanup=%d closed=%v, want 1, true", target.cleanupCount, target.closed)
 	}
 }
 
@@ -1294,6 +1713,22 @@ func TestExecAndWriteToFile(t *testing.T) {
 				fs: &fake.FileSystem{
 					MkDirErr:     []error{nil},
 					OpenFileResp: []*os.File{&os.File{}},
+				},
+			},
+			wantErr: cmpopts.AnyError,
+		},
+		{
+			name:       "CommandNonZeroExitEmptyStdErr",
+			opFile:     "test_file.txt",
+			targetPath: bundlePath,
+			params:     commandlineexecutor.Params{Executable: "sudo"},
+			opts: &options{
+				exec: func(ctx context.Context, p commandlineexecutor.Params) commandlineexecutor.Result {
+					return commandlineexecutor.Result{ExitCode: 1}
+				},
+				fs: &fake.FileSystem{
+					MkDirErr:     []error{nil},
+					OpenFileResp: []*os.File{{}},
 				},
 			},
 			wantErr: cmpopts.AnyError,
@@ -1779,8 +2214,9 @@ func TestPerformDiagnosticsOps(t *testing.T) {
 		{
 			name: "ErrorInConfigureInstanceWithTypeAll",
 			d: &Diagnose{
-				HyperThreading: "default",
-				Type:           "all",
+				HyperThreading:  "default",
+				Type:            "all",
+				AllowLiveHANAIO: true,
 			},
 			opts: &options{
 				exec: fakeExecForSuccess,
@@ -1793,14 +2229,22 @@ func TestPerformDiagnosticsOps(t *testing.T) {
 					OpenFileErr:  []error{nil},
 					MkDirErr:     []error{fmt.Errorf("error"), fmt.Errorf("error")},
 				},
+				openFIOTargetDir: func(string, bool) (fioTargetDir, error) {
+					return &fakeFIOTargetDir{
+						availBytes: 500 * bytesPerGiB,
+						totalBytes: 1000 * bytesPerGiB,
+					}, nil
+				},
+				evalSymlinks: func(p string) (string, error) { return p, nil },
 			},
 			wantCnt: 4,
 		},
 		{
 			name: "ErrorInAllExceptCompute",
 			d: &Diagnose{
-				HyperThreading: "default",
-				Type:           "all",
+				HyperThreading:  "default",
+				Type:            "all",
+				AllowLiveHANAIO: true,
 			},
 			opts: &options{
 				exec: fakeExecForSuccess,
@@ -1815,6 +2259,13 @@ func TestPerformDiagnosticsOps(t *testing.T) {
 					WriteStringToFileResp: []int{0, 1, 1},
 					WriteStringToFileErr:  []error{nil, nil, nil},
 				},
+				openFIOTargetDir: func(string, bool) (fioTargetDir, error) {
+					return &fakeFIOTargetDir{
+						availBytes: 500 * bytesPerGiB,
+						totalBytes: 1000 * bytesPerGiB,
+					}, nil
+				},
+				evalSymlinks:  func(p string) (string, error) { return p, nil },
 				cp:            defaultCloudProperties,
 				appsDiscovery: defaultAppsDiscovery,
 				cloudDiscoveryInterface: &clouddiscoveryfake.CloudDiscovery{
@@ -1999,6 +2450,7 @@ func TestDiagnosticsHandler(t *testing.T) {
 				Type:              "io",
 				BackintConfigFile: "sampleFile",
 				TestBucket:        "sample",
+				AllowLiveHANAIO:   true,
 			},
 			opts: &options{
 				exec: fakeExecForSuccess,
@@ -2015,7 +2467,16 @@ func TestDiagnosticsHandler(t *testing.T) {
 					WriteStringToFileResp: []int{0, 0, 0, 0},
 					WriteStringToFileErr:  []error{nil, nil, nil, nil},
 				},
-				z: mockedZipper{},
+				openFIOTargetDir: func(string, bool) (fioTargetDir, error) {
+					return &fakeFIOTargetDir{
+						availBytes: 500 * bytesPerGiB,
+						totalBytes: 1000 * bytesPerGiB,
+						tempDir:    "/hana/data/.google-cloud-sap-agent-fio-test",
+					}, nil
+				},
+				evalSymlinks: func(p string) (string, error) { return p, nil },
+				geteuid:      func() int { return 0 },
+				z:            mockedZipper{},
 			},
 			want: subcommands.ExitFailure,
 		},
