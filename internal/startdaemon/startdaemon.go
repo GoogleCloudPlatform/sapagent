@@ -718,12 +718,12 @@ func (d *Daemon) startConfigPollerRoutine(cancel context.CancelFunc) {
 }
 
 // validBetaServiceEndpointOverride returns endpoint and true if endpoint
-// targets a beta service and passes universe-domain endpoint validation.
+// targets the Compute beta service and passes Compute endpoint validation.
 func validBetaServiceEndpointOverride(endpoint string) (string, bool) {
 	if !strings.Contains(endpoint, "beta") {
 		return "", false
 	}
-	if err := configuration.ValidateServiceEndpoint(endpoint); err != nil {
+	if err := configuration.ValidateComputeServiceEndpoint(endpoint); err != nil {
 		log.Logger.Errorw("Ignoring invalid service_endpoint_override", "error", err)
 		return "", false
 	}

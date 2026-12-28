@@ -2002,6 +2002,197 @@ func TestValidateServiceEndpoint_RedactsSensitiveParts(t *testing.T) {
 	}
 }
 
+func TestValidateComputeServiceEndpoint(t *testing.T) {
+	tests := []struct {
+		name           string
+		universeDomain string
+		endpoint       string
+		wantErr        bool
+	}{
+		{
+			name:     "ComputeBetaWithTrailingSlash",
+			endpoint: "https://compute.googleapis.com/compute/beta/",
+		},
+		{
+			name:     "RejectComputeBetaWithoutTrailingSlash",
+			endpoint: "https://compute.googleapis.com/compute/beta",
+			wantErr:  true,
+		},
+		{
+			name:     "WWWComputeBeta",
+			endpoint: "https://www.googleapis.com/compute/beta/",
+		},
+		{
+			name:     "ExplicitPort443",
+			endpoint: "https://compute.googleapis.com:443/compute/beta/",
+		},
+		{
+			name:           "TPCComputeBeta",
+			universeDomain: "apis-berlin-build0.goog",
+			endpoint:       "https://compute.apis-berlin-build0.goog/compute/beta/",
+		},
+		{
+			name:           "TPCWWWComputeBeta",
+			universeDomain: "apis-berlin-build0.goog",
+			endpoint:       "https://www.apis-berlin-build0.goog/compute/beta/",
+		},
+		{
+			name:     "RejectNonComputeGoogleAPIsHost",
+			endpoint: "https://storage.googleapis.com/compute/beta/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectArbitrarySubdomain",
+			endpoint: "https://beta.googleapis.com/compute/beta/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectExternalHost",
+			endpoint: "https://example.com/compute/beta/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectHTTP",
+			endpoint: "http://compute.googleapis.com/compute/beta/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectNonBetaPath",
+			endpoint: "https://compute.googleapis.com/compute/v1/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectUnexpectedBetaPath",
+			endpoint: "https://compute.googleapis.com/other/beta/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectPathTraversal",
+			endpoint: "https://compute.googleapis.com/compute/beta/../v1/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectEncodedPath",
+			endpoint: "https://compute.googleapis.com/compute%2fbeta/",
+			wantErr:  true,
+		},
+		{
+			name:     "RejectDoubleSlashPath",
+			endpoint: "https://compute.googleapis.com//compute/beta/",
+			wantErr:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.universeDomain)
+			err := ValidateComputeServiceEndpoint(tc.endpoint)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Errorf("ValidateComputeServiceEndpoint(%q) err = %v, wantErr = %v", tc.endpoint, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestSanitizeRemote_Nil(t *testing.T) {
+	SanitizeRemote(nil, false)
+}
+
+func TestSanitizeRemote_StripsDisallowedFieldsAndNonLocalSecrets(t *testing.T) {
+	cfg := &cpb.Configuration{
+		ProvideSapHostAgentMetrics: wpb.Bool(true),
+		BareMetal:                  true,
+		ServiceEndpointOverride:    "http://192.0.2.1:8080/compute/beta/",
+		CloudProperties: &iipb.CloudProperties{
+			ProjectId:  "other-project",
+			InstanceId: "other-instance",
+		},
+		ParameterManagerConfig: &cpb.ParameterManagerConfig{
+			Project:                  "remote-project",
+			Location:                 "us-central1",
+			ParameterName:            "remote-param",
+			AllowRemoteCustomQueries: true,
+		},
+		CollectionConfiguration: &cpb.CollectionConfiguration{
+			CollectProcessMetrics: true,
+			DataWarehouseEndpoint: "http://192.0.2.1:8080/",
+			WorkloadValidationDbMetricsConfig: &cpb.HANAMetricsConfig{
+				Hostname:                 "192.0.2.10",
+				Port:                     "30015",
+				HanaDbUser:               "SYSTEM",
+				HanaDbPasswordSecretName: "remote-wlm-secret",
+			},
+		},
+		HanaMonitoringConfiguration: &cpb.HANAMonitoringConfiguration{
+			Enabled: true,
+			HanaInstances: []*cpb.HANAInstance{
+				{Name: "local-empty", Host: "", SecretName: "keep-empty"},
+				{Name: "local-name", Host: "localhost", SecretName: "keep-localhost"},
+				{Name: "local-ipv4", Host: "127.0.0.1", SecretName: "keep-ipv4"},
+				{Name: "local-ipv6", Host: "::1", SecretName: "keep-ipv6"},
+				{Name: "remote-ip", Host: "192.0.2.20", SecretName: "drop-remote-ip"},
+				{Name: "remote-dns", Host: "localhost.example.com", SecretName: "drop-remote-dns"},
+				{Name: "unspecified-ip", Host: "0.0.0.0", SecretName: "drop-unspecified"},
+			},
+			Queries: []*cpb.Query{
+				{Name: "default_host_queries", Enabled: false, Sql: "SELECT 1"},
+				{Name: "custom_query", Enabled: true, Sql: "SELECT 2"},
+			},
+		},
+	}
+
+	SanitizeRemote(cfg, false)
+
+	want := &cpb.Configuration{
+		ProvideSapHostAgentMetrics: wpb.Bool(true),
+		CollectionConfiguration: &cpb.CollectionConfiguration{
+			CollectProcessMetrics: true,
+			WorkloadValidationDbMetricsConfig: &cpb.HANAMetricsConfig{
+				Hostname:   "192.0.2.10",
+				Port:       "30015",
+				HanaDbUser: "SYSTEM",
+			},
+		},
+		HanaMonitoringConfiguration: &cpb.HANAMonitoringConfiguration{
+			Enabled: true,
+			HanaInstances: []*cpb.HANAInstance{
+				{Name: "local-empty", Host: "", SecretName: "keep-empty"},
+				{Name: "local-name", Host: "localhost", SecretName: "keep-localhost"},
+				{Name: "local-ipv4", Host: "127.0.0.1", SecretName: "keep-ipv4"},
+				{Name: "local-ipv6", Host: "::1", SecretName: "keep-ipv6"},
+				{Name: "remote-ip", Host: "192.0.2.20"},
+				{Name: "remote-dns", Host: "localhost.example.com"},
+				{Name: "unspecified-ip", Host: "0.0.0.0"},
+			},
+			Queries: []*cpb.Query{
+				{Name: "default_host_queries", Enabled: false},
+			},
+		},
+	}
+	if diff := cmp.Diff(want, cfg, protocmp.Transform()); diff != "" {
+		t.Errorf("SanitizeRemote() diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestSanitizeRemote_PreservesLocalWLMDBSecret(t *testing.T) {
+	cfg := &cpb.Configuration{
+		CollectionConfiguration: &cpb.CollectionConfiguration{
+			WorkloadValidationDbMetricsConfig: &cpb.HANAMetricsConfig{
+				Hostname:                 "127.0.0.1",
+				Port:                     "30015",
+				HanaDbUser:               "SYSTEM",
+				HanaDbPasswordSecretName: "local-wlm-secret",
+			},
+		},
+	}
+
+	SanitizeRemote(cfg, false)
+
+	if got := cfg.GetCollectionConfiguration().GetWorkloadValidationDbMetricsConfig().GetHanaDbPasswordSecretName(); got != "local-wlm-secret" {
+		t.Errorf("SanitizeRemote() stripped local WLM DB secret name: got %q, want %q", got, "local-wlm-secret")
+	}
+}
+
 func TestMergePMConfig_Sanitization(t *testing.T) {
 	origFetch := fetchParameter
 	t.Cleanup(func() { fetchParameter = origFetch })
@@ -2100,6 +2291,38 @@ func TestMergePMConfig_Sanitization(t *testing.T) {
 		}
 		if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
 			t.Errorf("mergePMConfig(ctx, nil, %+v) diff (-want +got):\n%s", localCfg, diff)
+		}
+	})
+
+	t.Run("BlocksRemoteHostnameRedirectForLocalWLMDBCredentials", func(t *testing.T) {
+		fetchParameter = func(ctx context.Context, client *parametermanager.Client, projectID, location, parameterName, version string) (*parametermanager.Resource, error) {
+			return &parametermanager.Resource{
+				Data:    `{"collection_configuration":{"workload_validation_db_metrics_config":{"hostname":"192.0.2.10","port":"30015"}}}`,
+				Version: "v3",
+			}, nil
+		}
+		localCfg := &cpb.Configuration{
+			ParameterManagerConfig: &cpb.ParameterManagerConfig{
+				Project:       "p",
+				Location:      "l",
+				ParameterName: "n",
+			},
+			CollectionConfiguration: &cpb.CollectionConfiguration{
+				WorkloadValidationDbMetricsConfig: &cpb.HANAMetricsConfig{
+					HanaDbUser:               "SYSTEM",
+					HanaDbPasswordSecretName: "local-secret",
+				},
+			},
+		}
+		got, _, err := mergePMConfig(t.Context(), nil, localCfg)
+		if err != nil {
+			t.Fatalf("mergePMConfig() returned unexpected error: %v", err)
+		}
+		if gotHost := got.GetCollectionConfiguration().GetWorkloadValidationDbMetricsConfig().GetHostname(); gotHost != "" {
+			t.Errorf("mergePMConfig() hostname = %q, want empty", gotHost)
+		}
+		if gotSecret := got.GetCollectionConfiguration().GetWorkloadValidationDbMetricsConfig().GetHanaDbPasswordSecretName(); gotSecret != "local-secret" {
+			t.Errorf("mergePMConfig() secret = %q, want %q", gotSecret, "local-secret")
 		}
 	})
 }

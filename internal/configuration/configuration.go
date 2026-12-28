@@ -22,6 +22,7 @@ import (
 	_ "embed" // Enable file embedding, see also http://go/go-embed.
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -191,35 +192,81 @@ func Write(config *cpb.Configuration, path string, write WriteConfigFile) error 
 	return write(path, content, 0600)
 }
 
-func sanitizeRemotePMConfig(remoteConfig *cpb.Configuration, allowRemoteCustomQueries bool) {
-	// Never allow a remote Parameter Manager payload to override local
+// isLoopbackHost reports whether host is empty (local default) or refers to a
+// local loopback address.
+func isLoopbackHost(host string) bool {
+	if host == "" {
+		return true
+	}
+	h := strings.ToLower(host)
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// SanitizeRemote removes configuration fields that must not be controlled by
+// remote configuration sources (such as Parameter Manager or VM Extension
+// Policies). When allowRemoteCustomQueries is false, custom HANA monitoring SQL
+// queries are dropped and SQL fields on default_* overrides are cleared.
+func SanitizeRemote(remoteConfig *cpb.Configuration, allowRemoteCustomQueries bool) {
+	if remoteConfig == nil {
+		return
+	}
+	// Never allow a remote configuration payload to override local
 	// ParameterManagerConfig settings (such as allow_remote_custom_queries or
 	// parameter_version).
-	remoteConfig.ParameterManagerConfig = nil
+	if remoteConfig.GetParameterManagerConfig() != nil {
+		log.Logger.Warn("Ignoring parameter_manager_config from remote configuration payload")
+		remoteConfig.ParameterManagerConfig = nil
+	}
 
 	if remoteConfig.GetServiceEndpointOverride() != "" {
-		log.Logger.Warn("Ignoring service_endpoint_override from Parameter Manager payload")
+		log.Logger.Warn("Ignoring service_endpoint_override from remote configuration payload")
 		remoteConfig.ServiceEndpointOverride = ""
 	}
-	if cc := remoteConfig.GetCollectionConfiguration(); cc.GetDataWarehouseEndpoint() != "" {
-		log.Logger.Warn("Ignoring data_warehouse_endpoint from Parameter Manager payload")
-		cc.DataWarehouseEndpoint = ""
+	if remoteConfig.GetBareMetal() {
+		log.Logger.Warn("Ignoring bare_metal from remote configuration payload")
+		remoteConfig.BareMetal = false
 	}
-	if hm := remoteConfig.GetHanaMonitoringConfiguration(); hm != nil && !allowRemoteCustomQueries {
-		var kept []*cpb.Query
-		var dropped []string
-		for _, q := range hm.GetQueries() {
-			if strings.HasPrefix(q.GetName(), "default_") {
-				q.Sql = ""
-				kept = append(kept, q)
-				continue
+	if remoteConfig.GetCloudProperties() != nil {
+		log.Logger.Warn("Ignoring cloud_properties from remote configuration payload")
+		remoteConfig.CloudProperties = nil
+	}
+	if cc := remoteConfig.GetCollectionConfiguration(); cc != nil {
+		if cc.GetDataWarehouseEndpoint() != "" {
+			log.Logger.Warn("Ignoring data_warehouse_endpoint from remote configuration payload")
+			cc.DataWarehouseEndpoint = ""
+		}
+		if dbCfg := cc.GetWorkloadValidationDbMetricsConfig(); dbCfg.GetHanaDbPasswordSecretName() != "" && !isLoopbackHost(dbCfg.GetHostname()) {
+			log.Logger.Warn("Ignoring workload_validation_db_metrics_config.hana_db_password_secret_name for non-local host in remote configuration payload")
+			dbCfg.HanaDbPasswordSecretName = ""
+		}
+	}
+	if hm := remoteConfig.GetHanaMonitoringConfiguration(); hm != nil {
+		for _, inst := range hm.GetHanaInstances() {
+			if inst.GetSecretName() != "" && !isLoopbackHost(inst.GetHost()) {
+				log.Logger.Warnw("Ignoring hana_monitoring_configuration secret_name for non-local host in remote configuration payload", "instance", inst.GetName())
+				inst.SecretName = ""
 			}
-			dropped = append(dropped, q.GetName())
 		}
-		if len(dropped) > 0 {
-			log.Logger.Warnw("Ignoring custom HANA monitoring queries from Parameter Manager because allow_remote_custom_queries is not enabled locally", "droppedQueries", dropped)
+		if !allowRemoteCustomQueries {
+			var kept []*cpb.Query
+			var dropped []string
+			for _, q := range hm.GetQueries() {
+				if strings.HasPrefix(q.GetName(), "default_") {
+					q.Sql = ""
+					kept = append(kept, q)
+					continue
+				}
+				dropped = append(dropped, q.GetName())
+			}
+			if len(dropped) > 0 {
+				log.Logger.Warnw("Ignoring custom HANA monitoring queries from remote configuration because allow_remote_custom_queries is not enabled locally", "droppedQueries", dropped)
+			}
+			hm.Queries = kept
 		}
-		hm.Queries = kept
 	}
 }
 
@@ -234,7 +281,14 @@ func mergePMConfig(ctx context.Context, pmClient *parametermanager.Client, confi
 	if err := protojson.Unmarshal([]byte(resource.Data), remoteConfig); err != nil {
 		return nil, "", err
 	}
-	sanitizeRemotePMConfig(remoteConfig, pmConfig.GetAllowRemoteCustomQueries())
+	SanitizeRemote(remoteConfig, pmConfig.GetAllowRemoteCustomQueries())
+	localWLMDB := config.GetCollectionConfiguration().GetWorkloadValidationDbMetricsConfig()
+	hasLocalCredsWithoutHost := (localWLMDB.GetHanaDbPassword() != "" || localWLMDB.GetHanaDbPasswordSecretName() != "") && localWLMDB.GetHostname() == ""
+	remoteWLMDB := remoteConfig.GetCollectionConfiguration().GetWorkloadValidationDbMetricsConfig()
+	if remoteWLMDB != nil && hasLocalCredsWithoutHost && !isLoopbackHost(remoteWLMDB.GetHostname()) {
+		log.Logger.Warn("Ignoring remote workload_validation_db_metrics_config.hostname because local configuration provides database credentials without an explicit hostname")
+		remoteWLMDB.Hostname = ""
+	}
 	proto.Merge(remoteConfig, config)
 	log.Logger.Info("Configuration successfully merged with Parameter Manager payload")
 	return remoteConfig, resource.Version, nil
@@ -354,41 +408,67 @@ func redactEndpoint(u *url.URL) string {
 	return redacted.String()
 }
 
+// parseValidatedServiceEndpoint parses and validates endpoint against HTTPS,
+// authority, and active universe-domain requirements, returning the parsed URL,
+// normalized lowercase host, and normalized lowercase universe domain.
+func parseValidatedServiceEndpoint(endpoint string) (*url.URL, string, string, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("invalid endpoint URL")
+	}
+	if u.Opaque != "" {
+		return nil, "", "", fmt.Errorf("endpoint must not be opaque")
+	}
+	redacted := redactEndpoint(u)
+	if u.Scheme != "https" {
+		return nil, "", "", fmt.Errorf("endpoint %q must use https scheme", redacted)
+	}
+	if u.User != nil {
+		return nil, "", "", fmt.Errorf("endpoint %q must not contain userinfo", redacted)
+	}
+	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return nil, "", "", fmt.Errorf("endpoint %q must not contain query parameters or fragments", redacted)
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return nil, "", "", fmt.Errorf("endpoint %q uses unsupported port %q", redacted, port)
+	}
+	host := strings.ToLower(u.Hostname())
+	if !isValidHostname(host) {
+		return nil, "", "", fmt.Errorf("endpoint %q has invalid hostname %q", redacted, host)
+	}
+	lowerHostPort := strings.ToLower(u.Host)
+	if lowerHostPort != host && lowerHostPort != host+":443" {
+		return nil, "", "", fmt.Errorf("endpoint %q has malformed host authority %q", redacted, u.Host)
+	}
+	domain := strings.ToLower(strings.TrimSuffix(metadataserver.UniverseDomain(), "."))
+	if !isValidHostname(domain) || !strings.HasSuffix(host, "."+domain) {
+		return nil, "", "", fmt.Errorf("endpoint host %q is not a subdomain of universe domain %q", host, domain)
+	}
+	return u, host, domain, nil
+}
+
 // ValidateServiceEndpoint verifies that an API endpoint override uses HTTPS,
 // has no userinfo, query parameters, fragments, or non-443 port, and targets a
 // subdomain of the active universe domain (e.g., *.googleapis.com in GDU).
 func ValidateServiceEndpoint(endpoint string) error {
-	u, err := url.Parse(endpoint)
+	_, _, _, err := parseValidatedServiceEndpoint(endpoint)
+	return err
+}
+
+// ValidateComputeServiceEndpoint verifies that a Compute beta service endpoint
+// override satisfies ValidateServiceEndpoint, targets an exact Compute API host
+// for the active universe domain (compute.<universe> or www.<universe>), and
+// uses the /compute/beta/ path.
+func ValidateComputeServiceEndpoint(endpoint string) error {
+	u, host, domain, err := parseValidatedServiceEndpoint(endpoint)
 	if err != nil {
-		return fmt.Errorf("invalid endpoint URL")
+		return err
 	}
-	if u.Opaque != "" {
-		return fmt.Errorf("endpoint must not be opaque")
+	if host != "compute."+domain && host != "www."+domain {
+		return fmt.Errorf("endpoint host %q is not an allowed Compute API host for universe domain %q", host, domain)
 	}
-	redacted := redactEndpoint(u)
-	if u.Scheme != "https" {
-		return fmt.Errorf("endpoint %q must use https scheme", redacted)
-	}
-	if u.User != nil {
-		return fmt.Errorf("endpoint %q must not contain userinfo", redacted)
-	}
-	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("endpoint %q must not contain query parameters or fragments", redacted)
-	}
-	if port := u.Port(); port != "" && port != "443" {
-		return fmt.Errorf("endpoint %q uses unsupported port %q", redacted, port)
-	}
-	host := strings.ToLower(u.Hostname())
-	if !isValidHostname(host) {
-		return fmt.Errorf("endpoint %q has invalid hostname %q", redacted, host)
-	}
-	lowerHostPort := strings.ToLower(u.Host)
-	if lowerHostPort != host && lowerHostPort != host+":443" {
-		return fmt.Errorf("endpoint %q has malformed host authority %q", redacted, u.Host)
-	}
-	domain := strings.ToLower(strings.TrimSuffix(metadataserver.UniverseDomain(), "."))
-	if !isValidHostname(domain) || !strings.HasSuffix(host, "."+domain) {
-		return fmt.Errorf("endpoint host %q is not a subdomain of universe domain %q", host, domain)
+	if u.RawPath != "" || u.Path != "/compute/beta/" {
+		return fmt.Errorf("endpoint %q must use /compute/beta/ path", redactEndpoint(u))
 	}
 	return nil
 }

@@ -82,10 +82,20 @@ func TestValidBetaServiceEndpointOverride(t *testing.T) {
 			wantOK:   true,
 		},
 		{
+			name:     "ValidWWWGoogleAPIsBeta",
+			endpoint: "https://www.googleapis.com/compute/beta/",
+			wantOK:   true,
+		},
+		{
 			name:           "ValidTPCBeta",
 			universeDomain: "apis-berlin-build0.goog",
 			endpoint:       "https://compute.apis-berlin-build0.goog/compute/beta/",
 			wantOK:         true,
+		},
+		{
+			name:     "WithoutTrailingSlashRejected",
+			endpoint: "https://compute.googleapis.com/compute/beta",
+			wantOK:   false,
 		},
 		{
 			name:     "NonBetaIgnored",
@@ -93,8 +103,23 @@ func TestValidBetaServiceEndpointOverride(t *testing.T) {
 			wantOK:   false,
 		},
 		{
+			name:     "NonComputeGoogleAPIsHostRejected",
+			endpoint: "https://storage.googleapis.com/compute/beta/",
+			wantOK:   false,
+		},
+		{
+			name:     "UnexpectedBetaPathRejected",
+			endpoint: "https://compute.googleapis.com/other/beta/",
+			wantOK:   false,
+		},
+		{
+			name:     "PathTraversalBetaRejected",
+			endpoint: "https://compute.googleapis.com/compute/beta/../v1/",
+			wantOK:   false,
+		},
+		{
 			name:     "ExternalBetaRejected",
-			endpoint: "https://attacker.example.com/compute/beta/",
+			endpoint: "https://example.com/compute/beta/",
 			wantOK:   false,
 		},
 		{
