@@ -26,10 +26,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/user"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -66,10 +68,34 @@ const (
 	bundlePath      = `/var/lib/google-cloud-sap-agent/bundles/`
 	timeStampFormat = time.TimeOnly
 	// TODO: Fine tune frequency and data point default values.
-	minFrequency           = 5
-	minTotalDataPoints     = 1
-	defaultTotalDataPoints = 6
+	minFrequency            = 5
+	minTotalDataPoints      = 1
+	defaultTotalDataPoints  = 6
+	bytesPerGiB             = uint64(1024 * 1024 * 1024)
+	defaultFIOTargetDir     = "/hana/data"
+	defaultFIOFileSizeGB    = 10
+	defaultFIORateLimit     = "250m"
+	minFIOSafetyMarginBytes = 20 * bytesPerGiB
+	fioSafetyMarginPercent  = 20
+	maxFIOFileSizeGB        = math.MaxInt64 / int64(bytesPerGiB)
 )
+
+var (
+	fioRateLimitRegex = regexp.MustCompile(`^([1-9][0-9]*[kKmMgG]?|0)$`)
+	liveHANAPaths     = []string{"/hana/data", "/hana/log", "/hana/shared"}
+)
+
+type fioBenchmark struct {
+	blockSize string
+	ioDepth   int
+}
+
+var fioBenchmarks = []fioBenchmark{
+	{blockSize: "256K", ioDepth: 256},
+	{blockSize: "512K", ioDepth: 256},
+	{blockSize: "1M", ioDepth: 64},
+	{blockSize: "64M", ioDepth: 64},
+}
 
 // Diagnose has args for performance diagnostics OTE subcommands.
 type Diagnose struct {
@@ -85,6 +111,10 @@ type Diagnose struct {
 	LogPath           string `json:"log-path"`
 	Frequency         int    `json:"frequency,string"`    // Collection frequency in seconds for compute data.
 	TotalDataPoints   int    `json:"total-points,string"` // Total data points to collect in time-series for compute data.
+	FIOTargetDir      string `json:"fio-target-dir"`
+	FIOFileSizeGB     int    `json:"fio-file-size-gb,string"`
+	FIORateLimit      string `json:"fio-rate-limit"`
+	AllowLiveHANAIO   bool   `json:"allow-live-hana-io,string"`
 	help              bool
 	oteLogger         *onetime.OTELogger
 	runOpts           *onetime.RunOptions
@@ -115,6 +145,15 @@ type uploader interface {
 	Upload(ctx context.Context) (int64, error)
 }
 
+// fioTargetDir abstracts a validated target directory descriptor for FIO
+// disk-space checks and descriptor-scoped temporary directory creation/cleanup.
+type fioTargetDir interface {
+	DiskSpace() (availBytes, totalBytes uint64, err error)
+	CreateTempDir() (tempDir string, cleanup func() error, err error)
+	Owner() (uid, gid uint32)
+	Close() error
+}
+
 // options is a struct to store the parameters required for the OTE subcommand.
 type options struct {
 	fs                      filesystem.FileSystem
@@ -128,6 +167,10 @@ type options struct {
 	appsDiscovery           func(context.Context, system.SapSystemDiscoveryInterface) *sappb.SAPInstances
 	collectProcesses        func(context.Context, computeresources.Parameters) []*computeresources.ProcessInfo
 	newProc                 computeresources.NewProcessWithContextHelper
+	openFIOTargetDir        func(string, bool) (fioTargetDir, error)
+	evalSymlinks            func(string) (string, error)
+	geteuid                 func() int
+	lookupUID               func(string) (*user.User, error)
 }
 
 // processStat is a struct to store the CPU, Memory and
@@ -179,6 +222,8 @@ func (*Diagnose) Usage() string {
 	[-backint-config-file=<path to backint config file>]	[-output-bucket=<name of bucket to upload the report] [-output-file-name=<diagnostics output name>]
 	[-output-file-path=<path to save output file generated>] [-hyper-threading=<default|off|on]
 	[-print-diff=<true|false>] [-frequency=<frequency in seconds for compute>] [-total-points=<total data points for compute>]
+	[-fio-target-dir=<path for FIO test file>] [-fio-file-size-gb=<size in GiB for FIO test file>]
+	[-fio-rate-limit=<FIO bandwidth cap, e.g. 250m or 0 for unlimited>] [-allow-live-hana-io=<true|false>]
 	[-h] [-loglevel=<debug|info|warn|error]>] [-log-path=<log-path>]` + "\n"
 }
 
@@ -193,6 +238,10 @@ func (d *Diagnose) SetFlags(fs *flag.FlagSet) {
 	fs.StringVar(&d.HyperThreading, "hyper-threading", "default", "Sets hyper threading settings for X4 machines")
 	fs.IntVar(&d.Frequency, "frequency", minFrequency, fmt.Sprintf("Sets the frequency in seconds for HANA compute metrics collection. (optional) (min: %v) Default: %v", minFrequency, minFrequency))
 	fs.IntVar(&d.TotalDataPoints, "total-points", defaultTotalDataPoints, fmt.Sprintf("Sets the total data points for HANA compute metrics collection. (optional) (min: %v) Default: %v", minTotalDataPoints, defaultTotalDataPoints))
+	fs.StringVar(&d.FIOTargetDir, "fio-target-dir", defaultFIOTargetDir, fmt.Sprintf("Sets the target directory for the FIO benchmark test file. (optional) Default: %s", defaultFIOTargetDir))
+	fs.IntVar(&d.FIOFileSizeGB, "fio-file-size-gb", defaultFIOFileSizeGB, fmt.Sprintf("Sets the size in GiB of the temporary FIO benchmark test file. (optional) Default: %d", defaultFIOFileSizeGB))
+	fs.StringVar(&d.FIORateLimit, "fio-rate-limit", defaultFIORateLimit, fmt.Sprintf("Sets the FIO per-job bandwidth rate limit (for example 250m, or 0 for unlimited). (optional) Default: %s", defaultFIORateLimit))
+	fs.BoolVar(&d.AllowLiveHANAIO, "allow-live-hana-io", false, "Allows running FIO benchmarks on live HANA paths (/hana/data, /hana/log, /hana/shared). (optional) Default: false")
 	fs.BoolVar(&d.PrintDiff, "print-diff", false, "Prints all configuration diffs and log messages for configureinstance to stdout as JSON")
 	fs.StringVar(&d.LogLevel, "loglevel", "", "Sets the logging level for the agent configuration file. (optional) Default: info")
 	fs.StringVar(&d.LogPath, "log-path", "", "The log path to write the log file (optional), default value is /var/log/google-cloud-sap-agent/performancediagnostics.log")
@@ -233,6 +282,10 @@ func (d *Diagnose) Run(ctx context.Context, lp log.Parameters, runOpts *onetime.
 		lp:               lp,
 		cp:               runOpts.CloudProperties,
 		collectProcesses: computeresources.CollectProcessesForInstance,
+		openFIOTargetDir: openSecureFIODir,
+		evalSymlinks:     filepath.EvalSymlinks,
+		geteuid:          os.Geteuid,
+		lookupUID:        user.LookupId,
 	}
 	return d.diagnosticsHandler(ctx, opts)
 }
@@ -320,7 +373,7 @@ func (d *Diagnose) performDiagnosticsOps(ctx context.Context, opts *options) []e
 				d.oteLogger.LogUsageError(usagemetrics.PerformanceDiagnosticsBackupFailure)
 				errs = append(errs, err...)
 			}
-			if err := d.runFIOCommands(ctx, opts); len(err) > 0 {
+			if err := d.runFIOCommands(ctx, opts, false); len(err) > 0 {
 				d.oteLogger.LogUsageError(usagemetrics.PerformanceDiagnosticsFIOFailure)
 				errs = append(errs, err...)
 			}
@@ -335,7 +388,7 @@ func (d *Diagnose) performDiagnosticsOps(ctx context.Context, opts *options) []e
 			}
 		case "io":
 			// Perform IO Operation.
-			if err := d.runFIOCommands(ctx, opts); len(err) > 0 {
+			if err := d.runFIOCommands(ctx, opts, true); len(err) > 0 {
 				d.oteLogger.LogUsageError(usagemetrics.PerformanceDiagnosticsFIOFailure)
 				errs = append(errs, err...)
 			}
@@ -392,6 +445,12 @@ func (d *Diagnose) validateParams(ctx context.Context) error {
 			err := fmt.Errorf("total data points must be at least %v and hence using default value of %v", minTotalDataPoints, defaultTotalDataPoints)
 			d.oteLogger.LogErrorToFileAndConsole(ctx, "invalid flag usage", err)
 			d.TotalDataPoints = defaultTotalDataPoints
+		}
+	}
+	if typeValues["io"] || typeValues["all"] {
+		if err := d.normalizeFIOParams(); err != nil {
+			d.oteLogger.LogErrorToFileAndConsole(ctx, "invalid flag usage", err)
+			return err
 		}
 	}
 	if d.OutputFilePath == "" {
@@ -936,43 +995,256 @@ func (d *Diagnose) runPerfDiag(ctx context.Context, opts *options) []error {
 	return errs
 }
 
+// normalizeFIOParams applies defaults and validates FIO-specific CLI flags.
+func (d *Diagnose) normalizeFIOParams() error {
+	if d.FIOTargetDir == "" {
+		d.FIOTargetDir = defaultFIOTargetDir
+	}
+	if strings.Contains(d.FIOTargetDir, ":") {
+		return fmt.Errorf("invalid fio-target-dir %q: path must not contain ':'", d.FIOTargetDir)
+	}
+	if d.FIOFileSizeGB < 0 || int64(d.FIOFileSizeGB) > maxFIOFileSizeGB {
+		return fmt.Errorf("fio-file-size-gb must be between 1 and %d, got %d", maxFIOFileSizeGB, d.FIOFileSizeGB)
+	}
+	if d.FIOFileSizeGB == 0 {
+		d.FIOFileSizeGB = defaultFIOFileSizeGB
+	}
+	if d.FIORateLimit == "" {
+		d.FIORateLimit = defaultFIORateLimit
+	}
+	if !fioRateLimitRegex.MatchString(d.FIORateLimit) {
+		return fmt.Errorf("invalid fio-rate-limit %q: expected a positive size with optional k/m/g suffix or 0", d.FIORateLimit)
+	}
+	return nil
+}
+
 // runFIOCommands runs the FIO commands in order to simulate HANA IO operations.
-func (d *Diagnose) runFIOCommands(ctx context.Context, opts *options) []error {
-	var errs []error
+func (d *Diagnose) runFIOCommands(ctx context.Context, opts *options, explicitIO bool) (errs []error) {
+	if err := d.normalizeFIOParams(); err != nil {
+		return []error{err}
+	}
+
+	absTargetDir, err := filepath.Abs(d.FIOTargetDir)
+	if err != nil {
+		return []error{fmt.Errorf("resolving FIO target directory %q: %v", d.FIOTargetDir, err)}
+	}
+	if isLiveHANAPath(absTargetDir) && !d.AllowLiveHANAIO {
+		return d.handleLiveHANAFIOGuard(ctx, absTargetDir, explicitIO)
+	}
+
+	evalSymlinks := opts.evalSymlinks
+	if evalSymlinks == nil {
+		evalSymlinks = filepath.EvalSymlinks
+	}
+	resolvedTargetDir, err := evalSymlinks(absTargetDir)
+	if err != nil {
+		return []error{fmt.Errorf("resolving FIO target directory %q: %v", absTargetDir, err)}
+	}
+	if strings.Contains(resolvedTargetDir, ":") {
+		return []error{fmt.Errorf("invalid FIO target directory %q: path must not contain ':'", resolvedTargetDir)}
+	}
+	if isLiveHANAPath(resolvedTargetDir) && !d.AllowLiveHANAIO {
+		return d.handleLiveHANAFIOGuard(ctx, resolvedTargetDir, explicitIO)
+	}
+
+	geteuid := opts.geteuid
+	if geteuid == nil {
+		geteuid = os.Geteuid
+	}
+	runAsRoot := geteuid() == 0
+
+	openTargetDir := opts.openFIOTargetDir
+	if openTargetDir == nil {
+		openTargetDir = openSecureFIODir
+	}
+	// Real SAP HANA mounts (/hana/data) are commonly owned by <sid>adm:sapsys.
+	// Allow a non-root leaf owner only when root explicitly opted into live
+	// HANA IO, and drop fio privileges to that owner below.
+	allowNonRootLeaf := runAsRoot && d.AllowLiveHANAIO && isLiveHANAPath(resolvedTargetDir)
+	targetDirHandle, err := openTargetDir(resolvedTargetDir, allowNonRootLeaf)
+	if err != nil {
+		return []error{fmt.Errorf("skipping FIO commands due to unsafe target directory: %v", err)}
+	}
+	defer func() {
+		if closeErr := targetDirHandle.Close(); closeErr != nil {
+			d.oteLogger.LogErrorToFileAndConsole(ctx, fmt.Sprintf("error closing FIO target directory %q", resolvedTargetDir), closeErr)
+		}
+	}()
+
+	var fioUser string
+	if runAsRoot {
+		if leafUID, _ := targetDirHandle.Owner(); leafUID != 0 {
+			fioUser, err = resolveUsernameByUID(ctx, leafUID, opts.lookupUID, opts.exec)
+			if err != nil {
+				return []error{fmt.Errorf("skipping FIO commands because target directory owner could not be resolved: %v", err)}
+			}
+		}
+	}
+
+	if err := checkFIODiskSpace(resolvedTargetDir, d.FIOFileSizeGB, targetDirHandle.DiskSpace); err != nil {
+		return []error{fmt.Errorf("skipping FIO commands due to disk space check failure: %v", err)}
+	}
+
 	d.oteLogger.LogMessageToFileAndConsole(ctx, "Running FIO commands...")
 	d.oteLogger.LogUsageAction(usagemetrics.PerformanceDiagnosticsFIO)
 	targetPath := path.Join(d.OutputFilePath, d.OutputFileName, "io")
 	if err := opts.fs.MkdirAll(targetPath, 0700); err != nil {
-		errs = append(errs, fmt.Errorf("error while creating a new directory: %s, error %s", targetPath, err.Error()))
-		return errs
+		return []error{fmt.Errorf("creating IO output directory %q: %v", targetPath, err)}
 	}
-	fileNames := []string{"data_randread_256K_100G", "data_randread_512K_100G", "data_randread_1M_100G", "data_randread_64M_100G"}
-	cmd := "sudo"
-	args := []string{
-		"fio --name=data_randread_256K_100G --filename=/hana/data/testfile --filesize=100G --time_based --ramp_time=2s --runtime=1m --ioengine=libaio --direct=1 --verify=0 --randrepeat=0 --bs=256K --iodepth=256 --rw=randread",
-		"fio --name=data_randread_512K_100G --filename=/hana/data/testfile --filesize=100G --time_based --ramp_time=2s --runtime=1m --ioengine=libaio --direct=1 --verify=0 --randrepeat=0 --bs=512K --iodepth=256 --rw=randread",
-		"fio --name=data_randread_1M_100G   --filename=/hana/data/testfile --filesize=100G --time_based --ramp_time=2s --runtime=1m --ioengine=libaio --direct=1 --verify=0 --randrepeat=0 --bs=1M   --iodepth=64 --rw=randread",
-		"fio --name=data_randread_64M_100G  --filename=/hana/data/testfile --filesize=100G --time_based --ramp_time=2s --runtime=1m --ioengine=libaio --direct=1 --verify=0 --randrepeat=0 --bs=64M  --iodepth=64 --rw=randread",
+
+	fioTempDir, cleanupTempDir, err := targetDirHandle.CreateTempDir()
+	if err != nil {
+		return []error{fmt.Errorf("creating temporary FIO directory in %q: %v", resolvedTargetDir, err)}
 	}
-	for i, arg := range args {
-		p := commandlineexecutor.Params{
-			Executable:  cmd,
-			ArgsToSplit: arg,
-			Timeout:     220,
+	defer func() {
+		if rmErr := cleanupTempDir(); rmErr != nil {
+			errs = append(errs, fmt.Errorf("cleaning up temporary FIO directory %q: %v", fioTempDir, rmErr))
 		}
-		if err := execAndWriteToFile(ctx, fileNames[i], targetPath, p, opts); err != nil {
+	}()
+
+	fioCtx, stop := notifyFIOContext(ctx)
+	defer stop()
+
+	testFile := filepath.Join(fioTempDir, "testfile")
+	for _, b := range fioBenchmarks {
+		if err := fioCtx.Err(); err != nil {
+			errs = append(errs, fmt.Errorf("FIO benchmark canceled: %v", err))
+			break
+		}
+		jobName := fmt.Sprintf("data_randread_%s_%dG", b.blockSize, d.FIOFileSizeGB)
+		// Run fio directly when root (dropping to fioUser if leaf is non-root-owned)
+		// so root never operates on an unprivileged user's path and cancellation
+		// terminates fio before deferred cleanup runs.
+		executable, args := buildFIOCommand(fioCommandOptions{
+			runAsRoot:  runAsRoot,
+			jobName:    jobName,
+			testFile:   testFile,
+			fileSizeGB: d.FIOFileSizeGB,
+			rateLimit:  d.FIORateLimit,
+			benchmark:  b,
+		})
+		p := commandlineexecutor.Params{
+			Executable: executable,
+			Args:       args,
+			User:       fioUser,
+			Timeout:    220,
+		}
+		if err := execAndWriteToFile(fioCtx, jobName, targetPath, p, opts); err != nil {
 			errs = append(errs, err)
+			if fioCtx.Err() != nil {
+				break
+			}
 		}
 	}
 	d.oteLogger.LogMessageToFileAndConsole(ctx, "Finished running FIO commands.")
 	return errs
 }
 
+// resolveUsernameByUID maps a numeric UID to a username via os/user, falling
+// back to `getent passwd <uid>` for LDAP/SSSD/NSS users under nocgo builds.
+func resolveUsernameByUID(ctx context.Context, targetUID uint32, lookupUID func(string) (*user.User, error), execFn commandlineexecutor.Execute) (string, error) {
+	uidStr := strconv.FormatUint(uint64(targetUID), 10)
+	if lookupUID == nil {
+		lookupUID = user.LookupId
+	}
+	if u, err := lookupUID(uidStr); err == nil && u != nil && u.Username != "" {
+		return u.Username, nil
+	}
+	if execFn == nil {
+		execFn = commandlineexecutor.ExecuteCommand
+	}
+	res := execFn(ctx, commandlineexecutor.Params{
+		Executable: "getent",
+		Args:       []string{"passwd", uidStr},
+		Timeout:    10,
+	})
+	if res.Error != nil {
+		return "", fmt.Errorf("looking up user for uid %d via getent: %v", targetUID, res.Error)
+	}
+	for _, line := range strings.Split(res.StdOut, "\n") {
+		fields := strings.Split(strings.TrimSpace(line), ":")
+		if len(fields) >= 3 && fields[0] != "" && fields[2] == uidStr {
+			return fields[0], nil
+		}
+	}
+	return "", fmt.Errorf("no passwd entry found for uid %d", targetUID)
+}
+
+func (d *Diagnose) handleLiveHANAFIOGuard(ctx context.Context, targetDir string, explicitIO bool) []error {
+	msg := fmt.Sprintf("FIO benchmark on live HANA path %q requires -allow-live-hana-io=true or a non-HANA -fio-target-dir", targetDir)
+	if explicitIO {
+		return []error{fmt.Errorf("refusing to run FIO benchmark on live HANA path: %s", msg)}
+	}
+	d.oteLogger.LogMessageToFileAndConsole(ctx, fmt.Sprintf("Skipping FIO benchmark: %s", msg))
+	return nil
+}
+
+func isLiveHANAPath(dir string) bool {
+	cleaned := filepath.Clean(dir)
+	for _, base := range liveHANAPaths {
+		cleanBase := filepath.Clean(base)
+		if cleaned == cleanBase || strings.HasPrefix(cleaned, cleanBase+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkFIODiskSpace(targetDir string, fileSizeGB int, diskSpace func() (uint64, uint64, error)) error {
+	if fileSizeGB <= 0 || int64(fileSizeGB) > maxFIOFileSizeGB {
+		return fmt.Errorf("invalid FIO file size %d GiB", fileSizeGB)
+	}
+	availBytes, totalBytes, err := diskSpace()
+	if err != nil {
+		return fmt.Errorf("checking available disk space in %q: %v", targetDir, err)
+	}
+	requiredBytes := uint64(fileSizeGB) * bytesPerGiB
+	safetyMargin := max(minFIOSafetyMarginBytes, (totalBytes/100)*fioSafetyMarginPercent)
+	if availBytes < requiredBytes || availBytes-requiredBytes < safetyMargin {
+		return fmt.Errorf("insufficient free space in %q for %d GiB FIO test file: available %d bytes, need at least %d bytes plus %d bytes safety margin", targetDir, fileSizeGB, availBytes, requiredBytes, safetyMargin)
+	}
+	return nil
+}
+
+type fioCommandOptions struct {
+	runAsRoot  bool
+	jobName    string
+	testFile   string
+	fileSizeGB int
+	rateLimit  string
+	benchmark  fioBenchmark
+}
+
+func buildFIOCommand(opts fioCommandOptions) (string, []string) {
+	fioArgs := []string{
+		fmt.Sprintf("--name=%s", opts.jobName),
+		fmt.Sprintf("--filename=%s", opts.testFile),
+		fmt.Sprintf("--filesize=%dG", opts.fileSizeGB),
+		"--time_based",
+		"--ramp_time=2s",
+		"--runtime=1m",
+		"--ioengine=libaio",
+		"--direct=1",
+		"--verify=0",
+		"--randrepeat=0",
+		fmt.Sprintf("--bs=%s", opts.benchmark.blockSize),
+		fmt.Sprintf("--iodepth=%d", opts.benchmark.ioDepth),
+		"--rw=randread",
+	}
+	if opts.rateLimit != "" && opts.rateLimit != "0" {
+		fioArgs = append(fioArgs, fmt.Sprintf("--rate=%s", opts.rateLimit))
+	}
+	if opts.runAsRoot {
+		return "fio", fioArgs
+	}
+	return "sudo", append([]string{"fio"}, fioArgs...)
+}
+
 // execAndWriteToFile executes the command and writes the output to the file.
 func execAndWriteToFile(ctx context.Context, opFile, targetPath string, params commandlineexecutor.Params, opts *options) error {
 	res := opts.exec(ctx, params)
-	if res.ExitCode != 0 && res.StdErr != "" {
-		return fmt.Errorf("error while executing %s command %v", res.StdErr, res.ExitCode)
+	if res.Error != nil || res.ExitCode != 0 {
+		return fmt.Errorf("executing %q failed (exit code %d, stderr %q): %v", params.Executable, res.ExitCode, res.StdErr, res.Error)
 	}
 	f, err := opts.fs.OpenFile(path.Join(targetPath, opFile), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
