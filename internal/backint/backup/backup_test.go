@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -425,5 +426,80 @@ func TestComposeChunks(t *testing.T) {
 				t.Errorf("composeChunks(%#v, %v) = %v, want prefix %v", test.p, test.chunkError, got, test.want)
 			}
 		})
+	}
+}
+
+func TestBackupFileConcurrentMetadata(t *testing.T) {
+	const (
+		bucketName = "concurrent-metadata"
+		numWorkers = 16
+	)
+	server := fakeServer(bucketName)
+	t.Cleanup(server.Stop)
+	bucketHandle := server.Client().Bucket(bucketName)
+
+	wantConfigMetadata := map[string]string{"custom-key": "custom-val"}
+	config := &bpb.BackintConfiguration{
+		Bucket:            bucketName,
+		UserId:            "test@TST",
+		FileReadTimeoutMs: 100,
+		Metadata:          map[string]string{"custom-key": "custom-val"},
+	}
+
+	start := make(chan struct{})
+	results := make([]string, numWorkers)
+	var wg sync.WaitGroup
+	for i := 0; i < numWorkers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			fileType := "#FILE"
+			if idx%2 == 1 {
+				fileType = "#PIPE"
+			}
+			p := parameters{
+				bucketHandle:     bucketHandle,
+				fileName:         fmt.Sprintf("/object-%d.txt", idx),
+				fileType:         fileType,
+				config:           config,
+				extension:        ".bak",
+				externalBackupID: fmt.Sprintf("12345-%d", idx),
+				reader:           bytes.NewReader(defaultContent),
+				fileSize:         int64(len(defaultContent)),
+				copier:           io.Copy,
+				connectParams:    defaultConnectParameters,
+			}
+			<-start
+			results[idx] = backupFile(context.Background(), p)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if diff := cmp.Diff(wantConfigMetadata, config.GetMetadata()); diff != "" {
+		t.Errorf("config.GetMetadata() mutated (-want +got):\n%s", diff)
+	}
+	for i, got := range results {
+		if !strings.HasPrefix(got, "#SAVED") {
+			t.Errorf("worker %d backupFile() = %q, want prefix #SAVED", i, got)
+			continue
+		}
+		wantBackupType := "FILE"
+		if i%2 == 1 {
+			wantBackupType = "PIPE"
+		}
+		objName := fmt.Sprintf("test@TST/object-%d.txt/12345-%d.bak", i, i)
+		attrs, err := bucketHandle.Object(objName).Attrs(context.Background())
+		if err != nil {
+			t.Errorf("worker %d Object(%q).Attrs() unexpected error: %v", i, objName, err)
+			continue
+		}
+		wantObjMetadata := map[string]string{
+			"custom-key":    "custom-val",
+			"X-Backup-Type": wantBackupType,
+		}
+		if diff := cmp.Diff(wantObjMetadata, attrs.Metadata); diff != "" {
+			t.Errorf("worker %d object %q metadata mismatch (-want +got):\n%s", i, objName, diff)
+		}
 	}
 }

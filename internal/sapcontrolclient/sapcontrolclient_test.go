@@ -18,14 +18,19 @@ package sapcontrolclient
 
 import (
 	_ "embed"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/GoogleCloudPlatform/sapagent/internal/soap"
 	"github.com/GoogleCloudPlatform/workloadagentplatform/sharedlibraries/log"
 )
 
@@ -114,6 +119,19 @@ func setupClient(t *testing.T) Client {
 	return New("10")
 }
 
+func resetSeenProcessList(t *testing.T, initial map[string][]string) {
+	t.Helper()
+	seenProcessListMu.Lock()
+	oldProcessList := seenProcessList
+	seenProcessList = initial
+	seenProcessListMu.Unlock()
+	t.Cleanup(func() {
+		seenProcessListMu.Lock()
+		seenProcessList = oldProcessList
+		seenProcessListMu.Unlock()
+	})
+}
+
 func TestGetProcessList(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -160,10 +178,7 @@ func TestGetProcessList(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			defer func(oldProcessList map[string][]string) {
-				seenProcessList = oldProcessList
-			}(seenProcessList)
-			seenProcessList = make(map[string][]string)
+			resetSeenProcessList(t, make(map[string][]string))
 
 			setupSAPMocks(t, test.fakeResponse)
 			c := setupClient(t)
@@ -182,10 +197,7 @@ func TestGetProcessList(t *testing.T) {
 
 func TestGetProcessListMissingProcess(t *testing.T) {
 	// Once a process is seen, it should not be missing in the next call.
-	defer func(oldProcessList map[string][]string) {
-		seenProcessList = oldProcessList
-	}(seenProcessList)
-	seenProcessList = nil
+	resetSeenProcessList(t, nil)
 
 	// First return all process GREEN.
 	mock := setupSAPMocks(t, processListResponse)
@@ -216,6 +228,66 @@ func TestGetProcessListMissingProcess(t *testing.T) {
 		t.Errorf("GetProcessList() returned unexpected diff (-want +got):\n%v", diff)
 	}
 
+}
+
+func TestGetProcessListConcurrent(t *testing.T) {
+	resetSeenProcessList(t, make(map[string][]string))
+
+	socketPath := filepath.Join(t.TempDir(), "sapcontrol.sock")
+	var reqCount atomic.Int64
+	l, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("net.Listen(unix, %q) failed: %v", socketPath, err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reqCount.Add(1)%2 == 0 {
+			w.Write([]byte(processListResponseSubset))
+			return
+		}
+		w.Write([]byte(processListResponse))
+	}))
+	srv.Listener.Close()
+	srv.Listener = l
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	const (
+		numWorkers    = 16
+		callsPerGroup = 20
+	)
+	start := make(chan struct{})
+	errs := make([]error, numWorkers)
+	var wg sync.WaitGroup
+	for i := 0; i < numWorkers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			c := Client{
+				soap: soap.NewUDSClient(socketPath),
+				sn:   fmt.Sprintf("%02d", idx%4),
+			}
+			<-start
+			for j := 0; j < callsPerGroup; j++ {
+				procs, err := c.GetProcessList()
+				if err != nil {
+					errs[idx] = err
+					return
+				}
+				if len(procs) == 0 {
+					errs[idx] = fmt.Errorf("GetProcessList() returned empty process list on iteration %d", j)
+					return
+				}
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("worker %d GetProcessList() failed: %v", i, err)
+		}
+	}
 }
 
 func TestABAPGetWPTable(t *testing.T) {
